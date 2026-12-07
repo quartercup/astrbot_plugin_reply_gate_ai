@@ -1,0 +1,948 @@
+{
+  "basics": {
+    "type": "object",
+    "description": "① 会话与身份（必填）",
+    "collapsed": false,
+    "items": {
+      "umo_whitelist": {
+        "description": "生效会话白名单",
+        "type": "list",
+        "default": [],
+        "_special": "umo",
+        "hint": "选择或填写生效的群聊/私聊 UMO，支持前缀通配（如 xxx*）或 *。不在白名单的会话不会被拦截。"
+      },
+      "admin_ids": {
+        "description": "管理员 ID",
+        "type": "list",
+        "default": [],
+        "_special": "sender_id",
+        "hint": "管理员可执行 /gate、/line、/search 指令，在对话记录中以「管理员称呼」标识。"
+      },
+      "admin_label": {
+        "description": "管理员称呼",
+        "type": "string",
+        "default": "我",
+        "hint": "管理员消息在上下文中显示的称呼。"
+      },
+      "bot_names": {
+        "description": "机器人昵称",
+        "type": "list",
+        "default": [
+          "助手"
+        ],
+        "hint": "句首叫昵称视为直接点名；AI 模式命中必送检，常规模式命中直接回复。"
+      },
+      "system_prompt": {
+        "description": "自定义人设（留空用内置）",
+        "type": "text",
+        "default": "",
+        "hint": "回复模型使用的系统人设。留空使用内置通用群友卡。"
+      },
+      "enable_private_chat": {
+        "description": "私聊生效",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，白名单内的私聊消息每句必回（无需 @）。"
+      }
+    }
+  },
+  "gate": {
+    "type": "object",
+    "description": "② AI 语境判断（DeepSeek / OpenAI 兼容）",
+    "collapsed": false,
+    "items": {
+      "ai_enabled": {
+        "description": "启用 AI 语境判断",
+        "type": "bool",
+        "default": true,
+        "obvious_hint": true,
+        "hint": "开：用轻量模型看上下文判 Y/N 决定是否开口；关：切回常规模式（概率 + 昵称）。"
+      },
+      "ai_api_base": {
+        "description": "判断模型 API 地址",
+        "type": "string",
+        "default": "https://api.deepseek.com",
+        "hint": "OpenAI 兼容接口地址（填到 /chat 之前，自动补 /chat/completions）。"
+      },
+      "ai_api_key": {
+        "description": "判断模型 API Key",
+        "type": "string",
+        "default": "",
+        "secret": true,
+        "hint": "用于语境判断、图门、记忆摘要、AI 分段等辅助调用。"
+      },
+      "ai_model": {
+        "description": "判断模型名",
+        "type": "string",
+        "default": "deepseek-chat",
+        "hint": "推荐使用低延迟轻量模型（如 deepseek-chat / deepseek-flash 等）。"
+      },
+      "ai_sample": {
+        "description": "送检抽样比例",
+        "type": "float",
+        "default": 1.0,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        },
+        "hint": "1.0 = 每条都判断；想省调用可降到 0.3~0.5。被 @ / 引用 / 命中昵称不受抽样影响。"
+      },
+      "ai_context_lines": {
+        "description": "判断上下文条数",
+        "type": "int",
+        "default": 12,
+        "slider": {
+          "min": 1,
+          "max": 40,
+          "step": 1
+        },
+        "hint": "送给判断模型的最近消息条数。"
+      },
+      "ai_temperature": {
+        "description": "判断温度",
+        "type": "float",
+        "default": 0.0,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        },
+        "hint": "推荐 0，保证 Y/N 判断稳定。"
+      },
+      "ai_disable_thinking": {
+        "description": "关闭深度思考",
+        "type": "bool",
+        "default": true,
+        "hint": "请求附带 thinking=disabled 以加快判断；若第三方接口报 400 请关闭此项。"
+      }
+    }
+  },
+  "reply": {
+    "type": "object",
+    "description": "③ 回复行为（分段 / @ / 兜底 / 表情）",
+    "collapsed": false,
+    "items": {
+      "at_probability": {
+        "description": "@ 回复对象概率",
+        "type": "float",
+        "default": 0.5,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        },
+        "hint": "0 = 不主动 @。优先 @ 回复中提到的成员，其次由判断模型识别回应对象。"
+      },
+      "quote_reply": {
+        "description": "使用引用回复",
+        "type": "bool",
+        "default": false,
+        "hint": "未触发 @ 时，引用触发消息进行回复（需平台支持）。"
+      },
+      "mention_command": {
+        "description": "支持「帮我@某人」",
+        "type": "bool",
+        "default": true,
+        "hint": "有人说「帮我 @ 小明」时直接代为 @ 对方（支持昵称及记忆里的外号）。"
+      },
+      "split_enabled": {
+        "description": "启用分段发送",
+        "type": "bool",
+        "default": true,
+        "hint": "将较长回复拆成多条短消息依次发出。"
+      },
+      "split_mode": {
+        "description": "分段方式",
+        "type": "string",
+        "default": "regex",
+        "options": [
+          "regex",
+          "words",
+          "ai"
+        ],
+        "labels": [
+          "正则断句",
+          "分隔词",
+          "AI 断句"
+        ],
+        "hint": "正则按标点切分；分隔词按固定字符切分；AI 由判断模型决定断点并校验不丢字。"
+      },
+      "split_regex": {
+        "description": "分段正则",
+        "type": "string",
+        "default": "(?<=[。！？!?…])",
+        "hint": "正则模式生效，默认在句末标点后切分。"
+      },
+      "split_words": {
+        "description": "分隔词",
+        "type": "list",
+        "default": [
+          "|||"
+        ],
+        "hint": "分隔词模式生效。"
+      },
+      "split_max_parts": {
+        "description": "最多拆几段",
+        "type": "int",
+        "default": 3,
+        "slider": {
+          "min": 1,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "超出部分自动合并到最后一段，防止刷屏。"
+      },
+      "split_min_chars": {
+        "description": "每段最少字数",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "split_delay": {
+        "description": "段间停顿（秒）",
+        "type": "float",
+        "default": 0.6,
+        "slider": {
+          "min": 0,
+          "max": 5,
+          "step": 0.1
+        }
+      },
+      "split_random": {
+        "description": "动态分段数",
+        "type": "bool",
+        "default": true,
+        "hint": "按回复长短自适应拆段数并小幅浮动。"
+      },
+      "split_dense_seconds": {
+        "description": "高频防刷屏窗口（秒）",
+        "type": "float",
+        "default": 120.0,
+        "slider": {
+          "min": 0,
+          "max": 900,
+          "step": 30
+        },
+        "hint": "窗口内发言达到上限后自动暂停分段，0 = 不限制。"
+      },
+      "split_dense_count": {
+        "description": "窗口内发言上限",
+        "type": "int",
+        "default": 3,
+        "slider": {
+          "min": 0,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "fail_ai_enabled": {
+        "description": "超时后由 AI 兜底接话",
+        "type": "bool",
+        "default": true,
+        "hint": "主回复模型超时或失败时，让判断模型结合上下文补一句简短回复。"
+      },
+      "fail_texts": {
+        "description": "超时固定兜底话术",
+        "type": "list",
+        "default": [],
+        "hint": "AI 兜底关闭或失败时随机发送其中一句；留空则静默。"
+      },
+      "sticker_enabled": {
+        "description": "联动表情库插件",
+        "type": "bool",
+        "default": false,
+        "hint": "允许模型使用 [表情] / [表情:标签] 从表情库随机附图（需配套表情库索引）。"
+      },
+      "sticker_dir": {
+        "description": "表情库目录",
+        "type": "string",
+        "default": "",
+        "hint": "留空默认读取 data/plugin_data/astrbot_plugin_sticker。"
+      },
+      "sticker_max": {
+        "description": "每条最多几张表情",
+        "type": "int",
+        "default": 1,
+        "slider": {
+          "min": 0,
+          "max": 3,
+          "step": 1
+        }
+      },
+      "summon_enabled": {
+        "description": "启用角色召唤（可选彩蛋）",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，群友说「召唤XX / 让XX说一句」可触发一次角色口吻发言。"
+      },
+      "summon_name": {
+        "description": "被召唤的角色名",
+        "type": "string",
+        "default": "",
+        "hint": "填写角色名，触发词会自动匹配「召唤/让/请 + 角色名」。"
+      },
+      "summon_cooldown_seconds": {
+        "description": "召唤冷却（秒）",
+        "type": "float",
+        "default": 180.0,
+        "slider": {
+          "min": 0,
+          "max": 3600,
+          "step": 30
+        }
+      }
+    }
+  },
+  "image": {
+    "type": "object",
+    "description": "④ 图片理解（转写 + 图门）",
+    "collapsed": true,
+    "items": {
+      "ai_image_gate": {
+        "description": "启用图门判断",
+        "type": "bool",
+        "default": true,
+        "obvious_hint": true,
+        "hint": "开：图片先转写为文字，再由判断模型决定是否将原图传给回复模型（省 token）。关：直接按原图直传开关决定。"
+      },
+      "ai_vision_passthrough": {
+        "description": "原图直传回复模型",
+        "type": "bool",
+        "default": true,
+        "hint": "图门关闭时生效：开则把原图直接传给 AstrBot 回复模型（需支持视觉）。"
+      },
+      "ai_vision_enabled": {
+        "description": "启用图片文字转写",
+        "type": "bool",
+        "default": true,
+        "hint": "将群友发的图片先转写进聊天上下文，供判断模型理解图意。"
+      },
+      "ai_vision_model": {
+        "description": "转写模型（留空同判断模型）",
+        "type": "string",
+        "default": "",
+        "hint": "需支持视觉输入；留空则复用 ai_model。"
+      },
+      "ai_vision_detail": {
+        "description": "转写精度",
+        "type": "string",
+        "default": "medium",
+        "options": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "labels": [
+          "低（省流量）",
+          "中（768px，推荐）",
+          "高（原图）"
+        ],
+        "hint": "中档依赖 Pillow 本地缩图，未安装 Pillow 时回退原图。"
+      },
+      "ai_vision_max_images": {
+        "description": "每批最多处理几张图",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 6,
+          "step": 1
+        }
+      },
+      "ai_image_ttl": {
+        "description": "图片缓存有效期（秒）",
+        "type": "int",
+        "default": 120,
+        "slider": {
+          "min": 10,
+          "max": 1800,
+          "step": 10
+        },
+        "hint": "超过该秒数的历史图片不再带入回复。"
+      }
+    }
+  },
+  "imagegen": {
+    "type": "object",
+    "description": "⑤ 生图 / 改图 / 表情包模板",
+    "collapsed": true,
+    "items": {
+      "image_gen_enabled": {
+        "description": "启用 AI 生图",
+        "type": "bool",
+        "default": false,
+        "hint": "OpenAI 兼容 /images/generations 接口；默认由模型在回复中写 [生图:…] 触发。"
+      },
+      "image_gen_api_base": {
+        "description": "生图 API 地址",
+        "type": "string",
+        "default": "https://api.openai.com/v1",
+        "hint": "OpenAI 兼容接口地址，自动拼接 /images/generations 或 /images/edits。"
+      },
+      "image_gen_api_key": {
+        "description": "生图 API Key",
+        "type": "string",
+        "default": "",
+        "secret": true
+      },
+      "image_gen_model": {
+        "description": "生图模型",
+        "type": "string",
+        "default": "gpt-image-1"
+      },
+      "image_gen_size": {
+        "description": "输出尺寸",
+        "type": "string",
+        "default": "1024x1024"
+      },
+      "image_gen_spontaneous": {
+        "description": "允许模型主动配图",
+        "type": "bool",
+        "default": false,
+        "hint": "关：仅当群友明确要图时才生图；开：模型可自行决定配图。"
+      },
+      "image_gen_max_per_reply": {
+        "description": "单次回复最多配图数",
+        "type": "int",
+        "default": 1,
+        "slider": {
+          "min": 1,
+          "max": 3,
+          "step": 1
+        }
+      },
+      "image_gen_ack_enabled": {
+        "description": "生图前先发提示语",
+        "type": "bool",
+        "default": true,
+        "hint": "调用生图/改图接口前先回一句提示，减少长时间等待感。"
+      },
+      "image_gen_ack_texts": {
+        "description": "生图等待话术",
+        "type": "list",
+        "default": [
+          "画着呢，等会儿",
+          "收到，正在画",
+          "在画了在画了"
+        ]
+      },
+      "image_gen_edit_enabled": {
+        "description": "启用 AI 改图",
+        "type": "bool",
+        "default": false,
+        "hint": "支持模型写 [改图:要求]，或走三步交互（说改图 → 发图 → 提要求）。"
+      },
+      "image_edit_ack_texts": {
+        "description": "改图等待话术",
+        "type": "list",
+        "default": [
+          "收到，开始改了",
+          "行，这就改",
+          "收到，改着呢"
+        ]
+      },
+      "image_edit_wait_seconds": {
+        "description": "改图三步等待超时（秒）",
+        "type": "float",
+        "default": 600.0,
+        "slider": {
+          "min": 30,
+          "max": 3600,
+          "step": 30
+        }
+      },
+      "image_gen_edit_triggers": {
+        "description": "改图触发词",
+        "type": "list",
+        "default": [
+          "改成",
+          "换成",
+          "修一下",
+          "把这张图",
+          "加个"
+        ]
+      },
+      "image_gen_trigger_direct": {
+        "description": "触发词直接生图（旧模式）",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后命中生图触发词直接调用生图，不经过对话模型。"
+      },
+      "image_gen_triggers": {
+        "description": "直接生图触发词",
+        "type": "list",
+        "default": [
+          "画一张",
+          "画个",
+          "画一只",
+          "生成图片",
+          "来张图"
+        ],
+        "hint": "仅在开启「触发词直接生图」或关闭 AI 模式时生效。"
+      },
+      "sticker_template_enabled": {
+        "description": "启用表情包模板合成",
+        "type": "bool",
+        "default": true,
+        "hint": "允许模型写 [表情包:模板名|文字]，在本地用 Pillow 合成配字表情包。"
+      },
+      "sticker_template_probability": {
+        "description": "表情包模板触发概率",
+        "type": "float",
+        "default": 0.1,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        },
+        "hint": "模型输出 [表情包:…] 时实际发图的概率，防止频繁刷表情包。"
+      },
+      "sticker_template_dir": {
+        "description": "模板目录",
+        "type": "string",
+        "default": "",
+        "hint": "留空默认 data/plugin_data/astrbot_plugin_reply_gate_ai/templates。放入图片即生效，可选同名 .json 配置 box/color/size/stroke/note。"
+      }
+    }
+  },
+  "search": {
+    "type": "object",
+    "description": "⑥ 联网检索",
+    "collapsed": true,
+    "items": {
+      "ai_search_enabled": {
+        "description": "启用联网检索",
+        "type": "bool",
+        "default": true,
+        "hint": "需要最新信息时自动检索并注入上下文。"
+      },
+      "ai_use_astrbot_tools": {
+        "description": "优先使用 AstrBot 搜索工具",
+        "type": "bool",
+        "default": true,
+        "hint": "开：将 AstrBot 内置或插件提供的搜索类工具交给回复模型自行调用。"
+      },
+      "ai_tool_keywords": {
+        "description": "工具筛选关键词",
+        "type": "list",
+        "default": [
+          "search",
+          "搜索",
+          "联网",
+          "网页",
+          "web",
+          "google",
+          "bing",
+          "百度"
+        ],
+        "hint": "仅开放名称或描述命中这些词的工具，避免暴露 shell/python 等危险工具。"
+      },
+      "ai_model_search": {
+        "description": "允许模型主动输出 [SEARCH:词]",
+        "type": "bool",
+        "default": true,
+        "hint": "回复模型若仅输出 [SEARCH: 关键词]，插件代搜一轮后再让其回答。"
+      },
+      "ai_search_on_image": {
+        "description": "带图回复时自动识图检索",
+        "type": "bool",
+        "default": true,
+        "hint": "原图进入回复模型时跳过判定直接搜一次（启用 AstrBot 内置搜索时不重复代搜）。"
+      },
+      "ai_search_always": {
+        "description": "每轮都判断是否需联网",
+        "type": "bool",
+        "default": false,
+        "hint": "关：仅消息含问句/时效词时才询问判断模型。"
+      },
+      "ai_search_force": {
+        "description": "每轮强制联网",
+        "type": "bool",
+        "default": false,
+        "hint": "跳过判断直接检索（纯笑声/过短消息自动跳过）。"
+      },
+      "ai_search_count": {
+        "description": "检索条数",
+        "type": "int",
+        "default": 5,
+        "slider": {
+          "min": 1,
+          "max": 10,
+          "step": 1
+        }
+      },
+      "ai_search_budget": {
+        "description": "检索超时预算（秒）",
+        "type": "float",
+        "default": 8.0,
+        "slider": {
+          "min": 1,
+          "max": 30,
+          "step": 1
+        }
+      },
+      "ai_search_memo": {
+        "description": "检索结果复用时长（秒）",
+        "type": "float",
+        "default": 600.0,
+        "slider": {
+          "min": 0,
+          "max": 3600,
+          "step": 60
+        },
+        "hint": "有效期内后续对话可继续参考上次检索结果，0 = 不复用。"
+      }
+    }
+  },
+  "memory": {
+    "type": "object",
+    "description": "⑦ 长期记忆（成员画像 / 话题 / 事实）",
+    "collapsed": true,
+    "items": {
+      "memory_enabled": {
+        "description": "启用长期记忆",
+        "type": "bool",
+        "default": true,
+        "hint": "定期压缩群聊摘要存入 sqlite，不保存原始聊天记录。"
+      },
+      "memory_every": {
+        "description": "更新间隔（消息条数）",
+        "type": "int",
+        "default": 80,
+        "slider": {
+          "min": 10,
+          "max": 500,
+          "step": 10
+        }
+      },
+      "memory_max_members": {
+        "description": "最多记录成员数",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 5,
+          "max": 50,
+          "step": 1
+        }
+      },
+      "memory_max_topics": {
+        "description": "最多记录话题数",
+        "type": "int",
+        "default": 8,
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        }
+      },
+      "memory_max_facts": {
+        "description": "最多记录事实条数",
+        "type": "int",
+        "default": 8,
+        "slider": {
+          "min": 0,
+          "max": 30,
+          "step": 1
+        },
+        "hint": "记录外号、约定等长期事实；0 = 关闭。"
+      }
+    }
+  },
+  "trigger": {
+    "type": "object",
+    "description": "⑧ 节奏触发（保底 / 活跃窗口）",
+    "collapsed": true,
+    "items": {
+      "burst_enabled": {
+        "description": "启用保底触发",
+        "type": "bool",
+        "default": true,
+        "hint": "群聊密集或长时间未发言时跳过判断直接回一次。"
+      },
+      "burst_mode": {
+        "description": "保底模式",
+        "type": "string",
+        "default": "prob",
+        "options": [
+          "prob",
+          "hard"
+        ],
+        "labels": [
+          "渐进概率",
+          "硬阈值"
+        ]
+      },
+      "burst_window": {
+        "description": "密度统计窗口（秒）",
+        "type": "float",
+        "default": 60.0,
+        "slider": {
+          "min": 5,
+          "max": 600,
+          "step": 5
+        }
+      },
+      "burst_count": {
+        "description": "窗口消息阈值",
+        "type": "int",
+        "default": 8,
+        "slider": {
+          "min": 2,
+          "max": 100,
+          "step": 1
+        }
+      },
+      "burst_since_reply": {
+        "description": "未回消息数阈值",
+        "type": "int",
+        "default": 15,
+        "slider": {
+          "min": 0,
+          "max": 200,
+          "step": 1
+        },
+        "hint": "0 = 关闭该条件。"
+      },
+      "ai_active_window": {
+        "description": "发言后活跃窗口（秒）",
+        "type": "float",
+        "default": 120.0,
+        "slider": {
+          "min": 0,
+          "max": 900,
+          "step": 30
+        },
+        "hint": "刚发言后的一段时间内更容易继续接话，0 = 关闭。"
+      },
+      "ai_sample_active": {
+        "description": "活跃期送检率",
+        "type": "float",
+        "default": 1.0,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        }
+      },
+      "ai_active_bias": {
+        "description": "活跃期 N 翻 Y 概率",
+        "type": "float",
+        "default": 0.25,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.05
+        }
+      }
+    }
+  },
+  "runtime": {
+    "type": "object",
+    "description": "⑨ 缓冲 / 并发 / 队列 / 常规模式",
+    "collapsed": true,
+    "items": {
+      "quiet_seconds": {
+        "description": "合并缓冲：安静等待（秒）",
+        "type": "float",
+        "default": 1.5,
+        "slider": {
+          "min": 0.3,
+          "max": 10,
+          "step": 0.1
+        },
+        "hint": "触发后等待短暂静默再打包，把连发多条合并为一次回复。"
+      },
+      "max_wait_seconds": {
+        "description": "合并缓冲：最长等待（秒）",
+        "type": "float",
+        "default": 8.0,
+        "slider": {
+          "min": 1,
+          "max": 60,
+          "step": 0.5
+        }
+      },
+      "timeout_seconds": {
+        "description": "回复模型超时（秒）",
+        "type": "float",
+        "default": 30.0,
+        "slider": {
+          "min": 5,
+          "max": 120,
+          "step": 1
+        }
+      },
+      "min_gap_seconds": {
+        "description": "最小回复间隔（秒）",
+        "type": "float",
+        "default": 0.0,
+        "slider": {
+          "min": 0,
+          "max": 300,
+          "step": 5
+        },
+        "hint": "0 = 不限；被 @ / 引用 / 私聊不受此限制。"
+      },
+      "max_concurrent": {
+        "description": "跨群最大并发数",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 0,
+          "max": 10,
+          "step": 1
+        },
+        "hint": "0 = 不限。"
+      },
+      "max_batch_lines": {
+        "description": "单批最多消息条数",
+        "type": "int",
+        "default": 12,
+        "slider": {
+          "min": 1,
+          "max": 30,
+          "step": 1
+        }
+      },
+      "max_batch_chars": {
+        "description": "单批最多字符数",
+        "type": "int",
+        "default": 900,
+        "slider": {
+          "min": 100,
+          "max": 3000,
+          "step": 100
+        }
+      },
+      "history_chars": {
+        "description": "回复携带历史长度（字符）",
+        "type": "int",
+        "default": 1600,
+        "slider": {
+          "min": 0,
+          "max": 6000,
+          "step": 100
+        },
+        "hint": "0 = 不携带跨轮历史。"
+      },
+      "queue_max": {
+        "description": "未完成队列熔断上限",
+        "type": "int",
+        "default": 20,
+        "slider": {
+          "min": 0,
+          "max": 200,
+          "step": 1
+        },
+        "hint": "达到上限后暂停新回复，防止上游异常时持续堆积；0 = 关闭。"
+      },
+      "queue_overload_text": {
+        "description": "队列熔断提示语",
+        "type": "string",
+        "default": "队列满了，先缓缓，等会儿再说。"
+      },
+      "queue_ttl_seconds": {
+        "description": "队列记录过期（秒）",
+        "type": "int",
+        "default": 90,
+        "slider": {
+          "min": 30,
+          "max": 86400,
+          "step": 30
+        }
+      },
+      "probability": {
+        "description": "常规模式回复概率",
+        "type": "float",
+        "default": 0.15,
+        "slider": {
+          "min": 0,
+          "max": 1,
+          "step": 0.01
+        },
+        "hint": "仅在关闭「AI 语境判断」时生效。"
+      },
+      "always_reply_on_at": {
+        "description": "@ / 引用必回",
+        "type": "bool",
+        "default": true
+      },
+      "command_passthrough": {
+        "description": "透传其他斜杠指令",
+        "type": "bool",
+        "default": true,
+        "hint": "非本插件指令（如 /provider、/reset）放行给 AstrBot。"
+      }
+    }
+  },
+  "prompts": {
+    "type": "object",
+    "description": "⑩ 提示词覆盖（高级，留空用内置）",
+    "collapsed": true,
+    "items": {
+      "prompt_detect": {
+        "description": "语境判断提示词",
+        "type": "text",
+        "default": "",
+        "hint": "支持 {names} 占位符；要求只输出 Y 或 N。"
+      },
+      "prompt_vision": {
+        "description": "图片转写提示词",
+        "type": "text",
+        "default": ""
+      },
+      "prompt_image_gate": {
+        "description": "图门判断提示词",
+        "type": "text",
+        "default": "",
+        "hint": "决定是否将原图传给回复模型，要求只输出 Y 或 N。"
+      },
+      "prompt_search": {
+        "description": "联网决策提示词",
+        "type": "text",
+        "default": "",
+        "hint": "要求输出 Y|关键词 或 N。"
+      },
+      "prompt_memory": {
+        "description": "长期记忆摘要提示词",
+        "type": "text",
+        "default": "",
+        "hint": "要求输出 {\"members\":[...],\"topics\":[...],\"facts\":[...]}。"
+      },
+      "prompt_at": {
+        "description": "@ 对象识别提示词",
+        "type": "text",
+        "default": "",
+        "hint": "要求输出群成员昵称或 N。"
+      },
+      "prompt_split": {
+        "description": "AI 分段提示词",
+        "type": "text",
+        "default": "",
+        "hint": "要求使用 ||| 分隔各段且不增删改字。"
+      },
+      "prompt_fail": {
+        "description": "超时兜底提示词",
+        "type": "text",
+        "default": ""
+      },
+      "prompt_summon": {
+        "description": "角色召唤提示词",
+        "type": "text",
+        "default": "",
+        "hint": "支持 {name} 占位符。"
+      },
+      "prompt_summon_cool": {
+        "description": "召唤冷却提示词",
+        "type": "text",
+        "default": "",
+        "hint": "支持 {name}、{left} 占位符。"
+      }
+    }
+  }
+}
