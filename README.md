@@ -1,158 +1,69 @@
 # 群聊回复闸门 · `astrbot_plugin_reply_gate_ai` v2.0.0
 
-面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（v4.x）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
-
-适合多人活跃群聊：没人 `@` 也能在合适时机自然接话，同时通过合并缓冲、串行锁与队列熔断避免刷屏和 API 过载。
+面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>=4.0,<5`）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
 
 > [!IMPORTANT]
-> **前置依赖：本插件仅支持 OneBot v11 协议，且需配合 AstrWeChat 使用！**
->
-> 本插件主要围绕 **AstrBot + AstrWeChat（OneBot v11 协议）** 的群聊消息格式与交互习惯开发适配（例如群内 `@` / 拍一拍文本兜底、引用回复、`umo_whitelist` 会话识别、群聊图片转写与防刷屏节奏等）。
-> **脱离 AstrWeChat 或非 OneBot v11 协议无法正常使用**；若用于其他协议或消息平台，可能出现 `@` 识别、引用、图片或发图等行为不兼容的情况。
+> **前置依赖**：本插件**仅支持 OneBot v11 协议**，且需配合 **AstrWeChat** 使用；脱离 AstrWeChat 或非 OneBot v11 协议无法正常使用。
 
 ---
 
-## 工作流程
+## 核心功能
 
-```text
-微信群消息（AstrWeChat → AstrBot）
-  │
-  ▼
-① 白名单校验（umo_whitelist）── 未命中 ──▶ 透传给 AstrBot 原生管线
-  │ 命中
-  ▼
-② 合并缓冲窗口（quiet_seconds / max_wait_seconds）+ 群聊图片转写
-  │
-  ▼
-③ 闸门决策（互斥、AI 优先）
-   ├─ AI 语境判断：轻量模型读取近期上下文，只输出 Y / N
-   └─ 常规模式：@ / 引用 / 昵称命中 + 随机概率
-  │
-  ├──▶ 判定 N：静默拦截（不打扰群聊）
-  └──▶ 判定 Y：交给 AstrBot 主对话模型生成 → 分段发送 / 表情包配字 / AI 生图或改图
-```
+- **双模式触发（AI 优先、互斥）**：默认由轻量 OpenAI 兼容模型读取上下文输出 `Y / N` 决定是否插话；关闭 `ai_enabled` 可切回 `@ / 引用 / 昵称 + 随机概率` 常规模式。
+- **防刷屏与节奏控制**：合并缓冲窗口（`quiet_seconds` / `max_wait_seconds`）、保底触发与活跃窗口、串行锁与 sqlite 队列熔断；支持正则 / 分隔词 / AI 分段发送。
+- **图片门控与多媒体**：群图先转写进上下文，再由判断模型决定是否传原图给主模型；支持 OpenAI 兼容生图 / 三步改图，以及 Pillow 本地表情包模板配字。
+- **联网检索与长期记忆**：优先复用 AstrBot 搜索工具，按需检索注入上下文；定期将群聊压缩为结构化摘要存入 `queue.db`，不保存原始聊天记录。
+- **Web 管理页（「闸门管理」）**：查看实时状态、对话时间线、三栏模型追踪、队列、长期记忆编辑与预设导入导出（导出自动剥离 API Key）。
 
 ---
 
-## 核心特性
+## 安装与最小配置
 
-- **双模式触发（互斥、AI 优先）**
-  - **AI 语境判断**：用轻量 OpenAI 兼容模型（默认 DeepSeek）读取近期上下文，只输出 `Y / N` 决定是否插话。
-  - **常规模式**：关闭 AI 判断后，按 `@ / 引用 / 昵称命中 + 随机概率` 触发，零额外调用成本。
-- **防刷屏与节奏控制**
-  - **合并缓冲窗口**：触发后等待短暂静默（`quiet_seconds`），把连发多条打包成一轮回复，配合 `max_wait_seconds` 兜底。
-  - **保底触发 & 活跃窗口**：群聊密集或长时间未发言自动保底；刚发言后的一段时间内更愿意自然接话。
-  - **分段发送**：支持正则、分隔词或 AI 断句（带完整性校验与防丢字回退），高频发言时自动暂停分段。
-- **图片门控与多媒体**
-  - **图片先转写再门控**：先将群图转写进上下文，再由判断模型决定是否将原图传给主回复模型，省 token 又不漏关键图。
-  - **AI 生图 / 改图 & 表情包模板**：支持 OpenAI 兼容 `/images/generations` 与 `/images/edits`（含三步改图交互），以及基于 Pillow 的本地表情包模板合成。
-- **联网检索与长期记忆**
-  - 优先复用 AstrBot 内置/插件搜索工具；否则按需自动检索并注入上下文。
-  - 定期将群聊压缩为结构化摘要（成员特征 / 近期话题 / 事实）存入 sqlite，不保存原始聊天记录。
-- **内置 Web 管理页（「闸门管理」）**
-  - 在 AstrBot WebUI → 插件 → **闸门管理** 中查看实时状态、对话时间线、三栏模型后台追踪、队列、长期记忆编辑与预设导入导出（导出自动脱敏 API Key）。
-
----
-
-## 快速开始
-
-### 1. 前置条件
-
-1. 已部署 **AstrBot v4.x**（`>=4.0,<5`）。
-2. 已安装并连通 **AstrWeChat**，且使用 **OneBot v11** 协议接入（仅支持 OneBot v11 协议）。
-
-### 2. 安装插件
-
-- **方式一（推荐）**：在 AstrBot WebUI → 插件管理 → **从 GitHub 安装**，填入仓库地址：
+### 1. 安装
+- **方式一（推荐）**：AstrBot WebUI → 插件管理 → **从 GitHub 安装**，填入：
   ```text
   https://github.com/quartercup/astrbot_plugin_reply_gate_ai
   ```
-- **方式二**：下载 Release 中的 `astrbot_plugin_reply_gate_ai.zip`，在 AstrBot WebUI → 插件管理中上传安装；或克隆至 AstrBot 的 `data/plugins/astrbot_plugin_reply_gate_ai` 目录后重载插件。
+- **方式二**：前往 [Releases](https://github.com/quartercup/astrbot_plugin_reply_gate_ai/releases) 下载 `astrbot_plugin_reply_gate_ai.zip`，解压至 `data/plugins/astrbot_plugin_reply_gate_ai`（或在 WebUI 上传 zip）后重载插件。
+- **可选依赖**（本地缩图与表情包模板配字）：`pip install Pillow`
 
-可选依赖（用于中档图片本地缩图与本地表情包模板配字）：
-
-```bash
-pip install Pillow
-```
-
-### 3. 最小配置
-
-打开插件配置面板，先填写前两组即可运行：
-
-1. **① 会话与身份**
-   - **生效会话白名单（`umo_whitelist`）**：选择或填写需要启用的微信群聊 / 私聊 UMO（支持前缀 `*` 通配）。*注：若 AstrBot 自身启用了访问控制白名单，也需同步放行对应会话。*
-   - **管理员 ID（`admin_ids`）**：填写管理员账号 ID，用于执行管理指令。
-   - **机器人昵称（`bot_names`）**：填写群友称呼机器人的名字。
-   - **自定义人设（`system_prompt`）**：留空使用内置通用群友卡，推荐按群风格自行定制。
-2. **② AI 语境判断**
-   - 填写 OpenAI 兼容的 **API 地址（`ai_api_base`）**、**API Key（`ai_api_key`）** 与 **模型名（`ai_model`）**；
-   - 若不想使用额外判断模型，直接关闭 `ai_enabled` 即可切到常规概率模式。
+### 2. 最小配置
+打开插件配置面板，填写前两组即可运行：
+1. **① 会话与身份**：`umo_whitelist`（生效群聊/私聊 UMO，支持 `*` 通配；若 AstrBot 开启了自身白名单需同步放行）、`admin_ids`（管理员 ID）、`bot_names`（机器人昵称）、`system_prompt`（人设，留空用内置通用群友卡）。
+2. **② AI 语境判断**：填写 `ai_api_base`、`ai_api_key`、`ai_model`；不用 AI 判断则关闭 `ai_enabled`。
 
 ---
 
 ## 常用指令
-
-管理员可在白名单会话中使用以下斜杠指令（非本插件指令默认透传给 AstrBot）：
 
 | 指令 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | `/gate` 或 `/gate status` | 所有人 | 查看当前模式、并发、队列与记忆进度 |
 | `/gate on` / `/gate off` | 管理员 | 临时开启或暂停当前会话的回复闸门 |
 | `/gate ai on` / `/gate ai off` | 管理员 | 临时切换 AI 判断 / 常规概率模式 |
-| `/gate prob 0.2` | 管理员 | 临时修改当前会话的常规回复概率 |
-| `/gate active 120` | 管理员 | 临时调整发言后的活跃窗口秒数（`0` 关闭） |
-| `/gate memory` / `clear` | 管理员 | 查看或清空当前会话长期记忆 |
+| `/gate prob 0.2` / `/gate active 120` | 管理员 | 临时调整常规回复概率 / 发言后活跃窗口秒数（`0` 关闭） |
+| `/gate memory` / `/gate memory clear` | 管理员 | 查看或清空当前会话长期记忆 |
 | `/gate preset list\|save\|load\|del\|reset` | 管理员 | 管理配置预设（`reset` 恢复面板配置） |
-| `/gate search 关键词` | 管理员 | 测试联网检索接口 |
-| `/search 关键词` | 管理员 | 联网搜索并由对话模型直接总结回答 |
-| `/gate tpl` | 管理员 | 查看已加载的本地表情包模板 |
-| `/gate members` | 管理员 | 查看最近记录的成员昵称与 ID |
+| `/gate search 关键词` / `/search 关键词` | 管理员 | 测试联网检索 / 联网搜索并由主模型直接回答 |
+| `/gate tpl` / `/gate members` | 管理员 | 查看本地表情包模板 / 最近记录的群成员 |
 | `/line` / `/line clear` | 管理员 | 查看或清空未回复请求队列 |
 
 ---
 
-## 表情包模板配置（可选）
+## Web 管理页与预设说明
 
-将 `.png` / `.jpg` / `.webp` 图片放入模板目录（默认 `data/plugin_data/astrbot_plugin_reply_gate_ai/templates`），文件名即模板名。
-
-可为每张模板附带同名 `.json` 控制文字排版与使用说明：
-
-```json
-{
-  "box": [40, 40, 260, 120],
-  "color": "#1F2937",
-  "size": 36,
-  "stroke": "",
-  "weight": "normal",
-  "note": "适合无语吐槽时配一句短字"
-}
-```
-
-- 省略 `box` 时默认以白字黑描边居中绘制在图片底部。
-- `note` 会自动注入提示词，引导模型在合适场景使用该模板。
-
----
-
-## 预设与面板配置说明
-
-- 保存并加载预设后，预设会覆盖大部分行为参数；**`umo_whitelist`（白名单）始终以配置面板为准**，不会被旧预设覆盖。
-- 导出预设时会自动移除 `ai_api_key` 和 `image_gen_api_key`，可放心分享；导入不含密钥的预设时会自动沿用当前面板密钥。
-- 想切回配置面板参数时，在管理页「预设」点击 **恢复面板配置** 或发送 `/gate preset reset` 即可生效，无需删除预设或重启。
-
----
-
-## 常见问题
-
-- **为什么配置好之后群里完全没反应？**
-  1. 确认已通过 **OneBot v11 协议** 连接 **AstrWeChat**，且该群的 UMO 已加入 `umo_whitelist`（并检查 AstrBot 自身的访问控制白名单是否放行）。
-  2. 在群里发送 `/gate status` 看是否返回状态；若无返回，说明消息未命中插件白名单或前置适配器未收到消息。
-- **为什么开了插件后，`@机器人` 有时也不回？**
-  - 白名单会话内的消息统一由本插件接管决策：若开启了 `ai_enabled` 且模型判断当前语境不需要回复（`N`），会静默拦截。可打开 WebUI **闸门管理 → 后台追踪** 查看每次判定的具体原因。
+- **入口**：AstrBot WebUI → 插件 → **闸门管理**（`views/memory/`）。
+- **预设规则**：加载预设后覆盖行为参数，但 **`umo_whitelist` 始终以配置面板为准**；导出自动移除 `ai_api_key` / `image_gen_api_key`；点 **恢复面板配置** 或发 `/gate preset reset` 可一键切回面板参数。
+- **表情包模板（可选）**：将图片放入 `data/plugin_data/astrbot_plugin_reply_gate_ai/templates`，文件名即模板名，可附同名 `.json` 配置 `box` / `color` / `size` / `stroke` / `weight` / `note`。
 
 ---
 
 ## 注意事项
 
 - 请勿与旧版 `reply_gate` / `reply_gate_judge` 同时启用，避免同优先级拦截冲突。
-- 白名单会话内的消息统一由本插件接管决策，未命中触发条件时将静默拦截（不再落回 AstrBot 默认管线）。
-- 后台追踪与对话时间线保存在内存中，重启后清空；队列、长期记忆与预设持久化在插件数据目录的 `queue.db`。
+- 白名单会话内的消息统一由本插件接管决策，判定 `N` 时静默拦截；若群里无反应，请先核对 AstrWeChat（OneBot v11）连通状态与 `umo_whitelist`，或在 **闸门管理 → 后台追踪** 查看判定原因。
+- 时间线与后台追踪仅存内存，重启清空；队列、长期记忆与预设持久化在插件数据目录的 `queue.db`。
+
+## 配套插件
+
+- [astrbot_plugin_sticker](https://github.com/quartercup/astrbot_plugin_sticker)：表情包库插件（自动收集去重、AI 打标签、按概率附带表情），可直接共存。
