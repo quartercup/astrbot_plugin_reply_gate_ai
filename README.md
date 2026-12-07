@@ -4,6 +4,34 @@
 
 适合多人活跃群聊：没人 `@` 也能在合适时机自然接话，同时通过合并缓冲、串行锁与队列熔断避免刷屏和 API 过载。
 
+> [!IMPORTANT]
+> **前置依赖：本插件需配合 AstrWeChat 使用！**
+>
+> 本插件主要围绕 **AstrBot + AstrWeChat（微信适配器）** 的群聊消息格式与交互习惯开发适配（例如群内 `@` / 拍一拍文本兜底、引用回复、`umo_whitelist` 会话识别、群聊图片转写与防刷屏节奏等）。
+> **脱离 AstrWeChat 无法正常使用**；若用于其他消息平台，可能出现 `@` 识别、引用、图片或发图等行为不兼容的情况。
+
+---
+
+## 工作流程
+
+```text
+微信群消息（AstrWeChat → AstrBot）
+  │
+  ▼
+① 白名单校验（umo_whitelist）── 未命中 ──▶ 透传给 AstrBot 原生管线
+  │ 命中
+  ▼
+② 合并缓冲窗口（quiet_seconds / max_wait_seconds）+ 群聊图片转写
+  │
+  ▼
+③ 闸门决策（互斥、AI 优先）
+   ├─ AI 语境判断：轻量模型读取近期上下文，只输出 Y / N
+   └─ 常规模式：@ / 引用 / 昵称命中 + 随机概率
+  │
+  ├──▶ 判定 N：静默拦截（不打扰群聊）
+  └──▶ 判定 Y：交给 AstrBot 主对话模型生成 → 分段发送 / 表情包配字 / AI 生图或改图
+```
+
 ---
 
 ## 核心特性
@@ -21,16 +49,25 @@
 - **联网检索与长期记忆**
   - 优先复用 AstrBot 内置/插件搜索工具；否则按需自动检索并注入上下文。
   - 定期将群聊压缩为结构化摘要（成员特征 / 近期话题 / 事实）存入 sqlite，不保存原始聊天记录。
-- **内置 Web 管理页**
+- **内置 Web 管理页（「闸门管理」）**
   - 在 AstrBot WebUI → 插件 → **闸门管理** 中查看实时状态、对话时间线、三栏模型后台追踪、队列、长期记忆编辑与预设导入导出（导出自动脱敏 API Key）。
 
 ---
 
 ## 快速开始
 
-### 1. 安装
+### 1. 前置条件
 
-在 AstrBot WebUI → 插件管理中上传 `astrbot_plugin_reply_gate_ai.zip`，或克隆至 AstrBot 的 `data/plugins/astrbot_plugin_reply_gate_ai` 目录后重载插件。
+1. 已部署 **AstrBot v4.x**（`>=4.0,<5`）。
+2. 已安装并连通 **AstrWeChat** 微信适配器。
+
+### 2. 安装插件
+
+- **方式一（推荐）**：在 AstrBot WebUI → 插件管理 → **从 GitHub 安装**，填入仓库地址：
+  ```text
+  https://github.com/quartercup/astrbot_plugin_reply_gate_ai
+  ```
+- **方式二**：下载 Release 中的 `astrbot_plugin_reply_gate_ai.zip`，在 AstrBot WebUI → 插件管理中上传安装；或克隆至 AstrBot 的 `data/plugins/astrbot_plugin_reply_gate_ai` 目录后重载插件。
 
 可选依赖（用于中档图片本地缩图与本地表情包模板配字）：
 
@@ -38,12 +75,12 @@
 pip install Pillow
 ```
 
-### 2. 最小配置
+### 3. 最小配置
 
 打开插件配置面板，先填写前两组即可运行：
 
 1. **① 会话与身份**
-   - **生效会话白名单（`umo_whitelist`）**：选择或填写需要启用的群聊 / 私聊 UMO（支持前缀 `*` 通配）。*注：若 AstrBot 自身启用了访问控制白名单，也需同步放行对应会话。*
+   - **生效会话白名单（`umo_whitelist`）**：选择或填写需要启用的微信群聊 / 私聊 UMO（支持前缀 `*` 通配）。*注：若 AstrBot 自身启用了访问控制白名单，也需同步放行对应会话。*
    - **管理员 ID（`admin_ids`）**：填写管理员账号 ID，用于执行管理指令。
    - **机器人昵称（`bot_names`）**：填写群友称呼机器人的名字。
    - **自定义人设（`system_prompt`）**：留空使用内置通用群友卡，推荐按群风格自行定制。
@@ -104,13 +141,13 @@ pip install Pillow
 
 ---
 
-## 本地测试
+## 常见问题
 
-插件配有离线单元测试（自动打桩 AstrBot API，无需安装 AstrBot）：
-
-```bash
-python tests/test_reply_gate_ai.py
-```
+- **为什么配置好之后群里完全没反应？**
+  1. 确认已连接 **AstrWeChat**，且该群的 UMO 已加入 `umo_whitelist`（并检查 AstrBot 自身的访问控制白名单是否放行）。
+  2. 在群里发送 `/gate status` 看是否返回状态；若无返回，说明消息未命中插件白名单或前置适配器未收到消息。
+- **为什么开了插件后，`@机器人` 有时也不回？**
+  - 白名单会话内的消息统一由本插件接管决策：若开启了 `ai_enabled` 且模型判断当前语境不需要回复（`N`），会静默拦截。可打开 WebUI **闸门管理 → 后台追踪** 查看每次判定的具体原因。
 
 ---
 
