@@ -1070,6 +1070,7 @@ class ReplyGate(Star):
                     }
         except Exception:  # noqa: BLE001
             self._group_names = {}
+        await self._sync_astrbot_umo_aliases()
         c = self.cfg
         self._log.info(
             "reply_gate v%s 已加载 | p=%.3f quiet=%.1fs maxWait=%.1fs timeout=%.0fs "
@@ -4489,6 +4490,9 @@ class ReplyGate(Star):
         await self.queue.prune(self.cfg.queue_ttl)
         rows = await self.queue.rows(max(1, min(200, int(
             request.query.get("limit", 50, type=int) or 50))))
+        missing = [r["umo"] for r in rows if r.get("umo") and not self._group_names.get(r["umo"])]
+        if missing:
+            await self._sync_astrbot_umo_aliases(missing)
         now = time.time()
         items = [{
             "id": r["id"],
@@ -4546,7 +4550,15 @@ class ReplyGate(Star):
                 row["memory"] = True
         except Exception:  # noqa: BLE001
             pass
-        # 对尚未缓存名称的群聊，尝试通过平台适配器静默补全群名称
+        # 优先从 AstrBot 内置 umo_aliases 数据库同步群名/好友名
+        missing_umos = [u for u in items if not self._group_names.get(u)]
+        if missing_umos:
+            await self._sync_astrbot_umo_aliases(missing_umos)
+            for u in missing_umos:
+                if self._group_names.get(u):
+                    items[u]["label"] = self._session_label(u)
+                    items[u]["group_name"] = self._group_names[u]
+        # 对仍未拿到名称的群聊，再尝试通过平台适配器调 OneBot get_group_info
         for umo, row in items.items():
             if not self._group_names.get(umo) and umo not in self._group_name_tried:
                 name = await self._fetch_group_name_via_platform(umo)
@@ -4579,6 +4591,8 @@ class ReplyGate(Star):
 
     async def api_status(self):
         umo = self._view_umo(str(request.query.get("umo", "") or ""))
+        if umo and not self._group_names.get(umo):
+            await self._sync_astrbot_umo_aliases([umo])
         ch = self.channels.get(umo) if umo else None
         if ch is None:
             ch = Channel(umo=umo)
@@ -4691,6 +4705,9 @@ class ReplyGate(Star):
     # ------------------------------------------------------------------ 记忆管理页接口
     async def api_memory_list(self):
         rows = await self.queue.list_memories()
+        missing = [r["umo"] for r in rows if r.get("umo") and not self._group_names.get(r["umo"])]
+        if missing:
+            await self._sync_astrbot_umo_aliases(missing)
         items = []
         for row in rows:
             try:
@@ -5338,6 +5355,37 @@ class ReplyGate(Star):
         except Exception:  # noqa: BLE001
             pass
 
+    async def _sync_astrbot_umo_aliases(
+        self, umos: list[str] | None = None
+    ) -> None:
+        """从 AstrBot 内置数据库的 umo_aliases 表读取群名与好友显示名。"""
+        get_db = getattr(self.context, "get_db", None)
+        if not callable(get_db):
+            return
+        try:
+            db = get_db()
+            getter = getattr(db, "get_umo_aliases", None)
+            if not callable(getter):
+                return
+            rows = await getter(umos) if umos is not None else await getter()
+        except Exception:  # noqa: BLE001
+            return
+        changed = False
+        for row in rows or []:
+            u = str(getattr(row, "umo", "") or "").strip()
+            if not u or self._group_names.get(u):
+                continue
+            alias = str(
+                getattr(row, "user_alias", None)
+                or getattr(row, "auto_name", None)
+                or ""
+            ).strip()[:40]
+            if alias:
+                self._group_names[u] = alias
+                changed = True
+        if changed:
+            await self._save_group_names()
+
     async def _fetch_group_name_via_platform(self, umo: str) -> str:
         """管理页加载会话列表时，对尚未缓存群名的白名单群尝试调 OneBot get_group_info。"""
         if not umo or "group" not in umo.lower():
@@ -5360,8 +5408,9 @@ class ReplyGate(Star):
                 if pid != platform_id:
                     continue
                 client = inst.get_client() if callable(getattr(inst, "get_client", None)) else None
-                api = getattr(client, "api", None)
-                caller = getattr(api, "call_action", None)
+                caller = getattr(client, "call_action", None)
+                if not callable(caller):
+                    caller = getattr(getattr(client, "api", None), "call_action", None)
                 if not callable(caller):
                     continue
                 api_gid = int(gid) if gid.isdigit() else gid

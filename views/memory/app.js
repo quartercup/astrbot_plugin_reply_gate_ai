@@ -221,7 +221,9 @@ async function loadSessions() {
       const opt = document.createElement("option");
       opt.value = it.umo;
       opt.title = it.umo;
+      const kindTag = /group/i.test(it.umo) ? "群" : /friend/i.test(it.umo) ? "私聊" : "";
       const tags = [
+        it.group_name ? kindTag : "",
         it.whitelist ? "白名单" : "",
         it.memory ? "有记忆" : "",
         it.rounds ? `${it.rounds} 轮` : "",
