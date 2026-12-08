@@ -2514,12 +2514,16 @@ class ReplyGate(Star):
 
     async def _fail_by_ai(self, ch: Channel,
                           batch: list[tuple[str, str]]) -> str:
-        system = ((self.cfg.system_prompt or PERSONA) + "\n\n"
-                  + self._prompt("prompt_fail", FAIL_PROMPT))
+        system = ((self.cfg.system_prompt or PERSONA)
+                  + self._identity_and_poke_hint()
+                  + "\n\n" + self._prompt("prompt_fail", FAIL_PROMPT))
         lines = self._render(batch, getattr(ch, "_batch_ids", None))
         ctx = "\n".join(content for _role, content in
                         ch.recent[-(self.cfg.ai_context_lines + 1):])[-1200:]
         user = f"群聊最近：\n{ctx}\n\n刚才没回成的消息：\n{lines}"
+        global_note = self._global_memory_note()
+        if global_note:
+            user = user + "\n\n" + global_note
         raw, rec, elapsed = await self._call_aux_llm(
             "超时接话", system, user,
             umo=ch.umo, temperature=0.9,
@@ -2547,6 +2551,22 @@ class ReplyGate(Star):
         prompts = getattr(self.cfg, "prompts", None) or {}
         return prompts.get(key) or default
 
+    def _identity_and_poke_hint(self) -> str:
+        """机器人自身称呼与拍一拍动作对象说明，主回复与超时兜底共用。"""
+        parts = [
+            "\n\n【拍一拍规则】\n"
+            "- 当消息出现「A 拍了拍 B + 后缀」（如“A 拍了拍 bot 然后被拍似了”“A 拍了拍 bot 被拍扁了”）时："
+            "A 是动手拍人的人，B 才是被拍和承受后缀动作的对象；如果 B 是你，那么“被拍似/被拍扁/被摸头”等动作都是发生在你身上，不是 A 身上。"
+        ]
+        names = [n for n in self.cfg.bot_names if n]
+        if names:
+            parts.append(
+                "\n\n【你的群内称呼】\n- 你在群里的昵称/称呼是："
+                + "、".join(names)
+                + "（群友 @ 这些名字、直接叫这些名字、或拍了拍这些名字时，对象都是你本人，回复时不要 @ 自己）。"
+            )
+        return "".join(parts)
+
     def _format_hint(self) -> str:
         """按当前开关拼格式提示：没开的功能不教模型写标记。"""
         parts = [FORMAT_HINT]
@@ -2555,7 +2575,7 @@ class ReplyGate(Star):
             parts.append(
                 "\n\n【你的群内称呼】\n- 你在群里的昵称/称呼是："
                 + "、".join(names)
-                + "（群友 @ 这些名字、直接叫这些名字、或拍了拍这些名字时，对象都是你本人）。"
+                + "（群友 @ 这些名字、直接叫这些名字、或拍了拍这些名字时，对象都是你本人，回复时不要 @ 自己）。"
             )
         if self.cfg.ai_search_enabled and self.cfg.ai_model_search:
             parts.append(HINT_MODEL_SEARCH)
