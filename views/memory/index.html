@@ -182,6 +182,30 @@
     .strip.grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .strip.grid3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .strip.grid4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .strip.grid5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .strip.grid6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    .section-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px;
+      background: var(--surface-2);
+      margin-bottom: 12px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .section-head h2 { font-size: 14px; font-weight: 600; margin: 0; }
+    .note-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+    .note-row { display: flex; align-items: center; gap: 6px; }
+    .note-idx {
+      width: 24px; text-align: right; color: var(--muted);
+      font-size: 12px; font-variant-numeric: tabular-nums; flex: 0 0 auto;
+    }
+    .note-row input[type="text"] { flex: 1 1 auto; min-width: 0; background: var(--bg); }
     .card {
       border: 1px solid var(--border);
       border-radius: var(--radius);
@@ -448,6 +472,7 @@
   <section class="panel active" id="panel-trace">
     <div class="toolbar">
       <select id="sessionSel" title="切换会话"></select>
+      <button class="ghost" id="renameSession" title="为当前群/会话设置备注名称">改群名</button>
       <button class="ghost" id="refreshSessions">刷新会话</button>
       <button id="refreshTrace">刷新</button>
       <label class="toggle"><input type="checkbox" id="autoTrace" checked /> 自动刷新</label>
@@ -456,7 +481,7 @@
     <div class="strip" id="strip"></div>
 
     <details class="prefs">
-      <summary>自定义状态卡片</summary>
+      <summary>自定义状态卡片 <span class="meta" id="prefsSummary"></span></summary>
       <div class="prefs-body">
         <label class="meta">列数
           <select id="colsSel">
@@ -464,8 +489,12 @@
             <option value="2">2 列</option>
             <option value="3">3 列</option>
             <option value="4">4 列</option>
+            <option value="5">5 列</option>
+            <option value="6">6 列</option>
           </select>
         </label>
+        <button class="ghost sm" id="prefsAll" type="button">全选</button>
+        <button class="ghost sm" id="prefsDefault" type="button">恢复默认</button>
         <div class="checks" id="prefsChecks"></div>
       </div>
     </details>
@@ -516,18 +545,40 @@
 
   <!-- 记忆 -->
   <section class="panel" id="panel-memory">
-    <div class="toolbar">
-      <select id="umo"></select>
-      <span class="pill" id="memStats" hidden></span>
-      <span class="meta" id="updated"></span>
+    <div class="section-box">
+      <div class="section-head">
+        <h2>全局永久记忆</h2>
+        <span class="pill primary" id="globalNotesCount">0/30 条</span>
+        <span class="meta">不随聊天滚动清空，自动追加在每次回复 prompt 末尾（群内可用 /gate 记住 内容）</span>
+        <span class="spacer"></span>
+        <button class="ghost sm" id="reloadGlobal" type="button">刷新</button>
+      </div>
+      <div class="note-list" id="globalNoteList"></div>
+      <div class="toolbar" style="margin-bottom:0;">
+        <input type="text" id="newGlobalNote" style="flex:1 1 240px;" placeholder="输入要永久记住的内容（如：我的昵称叫小橘，别人叫小橘就是在叫我）…" />
+        <button class="ghost" id="addGlobalNote" type="button">添加一条</button>
+        <button id="saveGlobalNotes" type="button">保存全局记忆</button>
+      </div>
     </div>
-    <textarea id="editor" spellcheck="false" placeholder='{"members":[],"topics":[],"facts":[]}'></textarea>
-    <div class="toolbar" style="margin-top:8px;">
-      <button id="save">保存</button>
-      <button class="ghost" id="formatMem">格式化 JSON</button>
-      <button class="ghost" id="reload">重新读取</button>
-      <span class="spacer"></span>
-      <button class="ghost danger" id="clear">清空该会话记忆</button>
+
+    <div class="section-box" style="margin-bottom:0;">
+      <div class="section-head">
+        <h2>会话滚动记忆</h2>
+        <span class="meta">按群隔离，聊满设定条数后自动总结更新</span>
+      </div>
+      <div class="toolbar">
+        <select id="umo"></select>
+        <span class="pill" id="memStats" hidden></span>
+        <span class="meta" id="updated"></span>
+      </div>
+      <textarea id="editor" spellcheck="false" placeholder='{"members":[],"topics":[],"facts":[]}'></textarea>
+      <div class="toolbar" style="margin-top:8px; margin-bottom:0;">
+        <button id="save">保存会话记忆</button>
+        <button class="ghost" id="formatMem">格式化 JSON</button>
+        <button class="ghost" id="reload">重新读取</button>
+        <span class="spacer"></span>
+        <button class="ghost danger" id="clear">清空该会话记忆</button>
+      </div>
     </div>
   </section>
 

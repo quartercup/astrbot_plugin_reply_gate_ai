@@ -13,6 +13,7 @@ const UMO_KEY = "reply_gate_umo";
 const PREFS_KEY = "reply_gate_strip_prefs";
 
 let memoryItems = [];
+let globalNotes = [];
 let sessionItems = [];
 let currentUmo = readStore(UMO_KEY);
 let traceTimer = null;
@@ -44,24 +45,48 @@ function withTimeout(promise, ms, label) {
 const apiGet = (name, params) => withTimeout(bridge.apiGet(name, params), 8000, name);
 const apiPost = (name, body) => withTimeout(bridge.apiPost(name, body), 15000, name);
 
+function fmtUptime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s % 60}s`;
+  return `${s}s`;
+}
+
 // ---------------- 状态卡片
 const STATUS_CARDS = [
   ["session", "当前会话", (s) => s.umo_label || "-"],
+  ["enabled", "闸门开关", (s) => (s.enabled === false ? "已暂停" : "开启")],
+  ["mode", "触发模式", (s) => (s.ai ? "AI 语境判断" : "常规概率")],
+  ["ch_state", "会话状态", (s) => s.ch_state || (s.busy ? "生成中" : "空闲")],
+  ["pending", "缓冲待发", (s) => `${s.pending || 0} 条`],
+  ["since_reply", "未回消息", (s) => `${s.since_reply || 0} 条`],
+  ["rounds", "对话轮次", (s) => `${s.rounds || 0} 轮`],
   ["queue", "队列", (s) => `${s.queue || 0}/${s.queue_max || 0}`],
   ["inflight", "并发", (s) => String(s.inflight || 0)],
   ["active_left", "活跃剩余", (s) => `${s.active_left || 0}s`],
   ["last_reply_ago", "上次回复", (s) => (s.last_reply_ago >= 0 ? `${s.last_reply_ago}s 前` : "-")],
+  ["ai_rate", "抽样 / 概率", (s) => (s.ai ? `抽样 ${Number(s.ai_sample ?? 1).toFixed(2)}` : `概率 ${Number(s.prob ?? 0).toFixed(2)}`)],
   ["memory", "记忆进度", (s) => `${s.memory_since ?? s.memory ?? 0}/${s.memory_every || 0}`],
+  ["global_notes", "全局记忆", (s) => `${s.global_notes || 0} 条`],
   ["split", "分段", (s) => s.split_mode || "-"],
   ["image_gate", "图片策略", (s) => s.image_mode || "-"],
   ["search", "联网", (s) => s.search || "-"],
   ["image_gen", "AI 生图", (s) => s.image_gen || "-"],
   ["image_jobs", "生图任务", (s) => String(s.image_jobs || 0)],
+  ["templates", "表情模板", (s) => `${s.templates || 0} 个`],
+  ["members", "已知成员", (s) => `${s.members || 0} 人`],
+  ["sessions_count", "活跃会话", (s) => `${s.sessions_count || 0} 个`],
+  ["provider", "回复模型", (s) => s.provider || "-"],
+  ["preset", "生效预设", (s) => s.preset || "配置面板"],
+  ["bot_names", "机器人昵称", (s) => s.bot_names || "-"],
+  ["uptime", "运行时长", (s) => fmtUptime(s.uptime)],
   ["last_error", "最近错误", (s) => s.last_error || ""],
 ];
 const DEFAULT_KEYS = [
-  "session", "queue", "active_left", "last_reply_ago",
-  "memory", "split", "image_gate", "search", "last_error",
+  "session", "ch_state", "queue", "pending", "active_left", "last_reply_ago",
+  "memory", "global_notes", "split", "image_gate", "search", "last_error",
 ];
 let prefs = { cols: 0, keys: DEFAULT_KEYS.slice() };
 
@@ -73,10 +98,16 @@ function loadPrefs() {
     if (Array.isArray(p.keys)) {
       prefs.keys = p.keys.filter((k) => STATUS_CARDS.some((c) => c[0] === k));
     }
-    if ([0, 2, 3, 4].includes(Number(p.cols))) prefs.cols = Number(p.cols);
+    if ([0, 2, 3, 4, 5, 6].includes(Number(p.cols))) prefs.cols = Number(p.cols);
   } catch { /* ignore */ }
 }
 const savePrefs = () => writeStore(PREFS_KEY, JSON.stringify(prefs));
+
+function updatePrefsSummary() {
+  if ($("prefsSummary")) {
+    $("prefsSummary").textContent = `（已选 ${prefs.keys.length} / ${STATUS_CARDS.length} 项）`;
+  }
+}
 
 function buildPrefs() {
   const box = $("prefsChecks");
@@ -91,12 +122,14 @@ function buildPrefs() {
       if (cb.checked) { if (!prefs.keys.includes(key)) prefs.keys.push(key); }
       else { prefs.keys = prefs.keys.filter((k) => k !== key); }
       savePrefs();
+      updatePrefsSummary();
       renderStrip(lastStripData);
     });
     wrap.append(cb, document.createTextNode(label));
     box.append(wrap);
   }
   if ($("colsSel")) $("colsSel").value = String(prefs.cols);
+  updatePrefsSummary();
 }
 
 function renderStrip(st) {
@@ -141,7 +174,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     if (name === "trace") { loadSessions(); loadState(); loadTrace(); startTimers(); }
     if (name === "debug") { loadSessions(); dbgPopulateSessions(); loadDebug(true); startDbgTimer(); }
     if (name === "queue") loadQueue();
-    if (name === "memory") loadMemory();
+    if (name === "memory") { loadGlobalNotes(); loadMemory(); }
     if (name === "presets") loadPresets();
   });
 });
@@ -187,6 +220,7 @@ async function loadSessions() {
     for (const it of sessionItems) {
       const opt = document.createElement("option");
       opt.value = it.umo;
+      opt.title = it.umo;
       const tags = [
         it.whitelist ? "白名单" : "",
         it.memory ? "有记忆" : "",
@@ -340,6 +374,25 @@ function stopTimers() {
   if (stateTimer) { clearInterval(stateTimer); stateTimer = null; }
 }
 
+async function renameCurrentSession() {
+  if (!currentUmo) return toast("请先选择一个会话");
+  const item = sessionItems.find((x) => x.umo === currentUmo);
+  const oldName = (item && item.group_name) || "";
+  const input = prompt(
+    `为会话设置显示名称（留空则恢复默认）：\n${currentUmo}`,
+    oldName
+  );
+  if (input === null) return;
+  try {
+    const r = await apiPost("session/rename", { umo: currentUmo, name: input.trim() });
+    toast(r.name ? `已设为「${r.name}」` : "已恢复默认显示");
+    await loadSessions();
+    loadState();
+  } catch (error) {
+    toast("改名失败：" + (error.message || error));
+  }
+}
+
 // ---------------- 队列
 async function loadQueue() {
   try {
@@ -351,10 +404,18 @@ async function loadQueue() {
     $("queueInfo").textContent = `当前 ${data.total} / ${data.max} 条`;
     for (const r of list) {
       const tr = document.createElement("tr");
-      for (const c of [`#${r.id}`, r.umo.split(":").slice(-1)[0], r.sender,
-                       (r.preview || "").slice(0, 28), `${r.age}s`]) {
+      const sessLabel = r.umo_label || r.umo.split(":").slice(-1)[0];
+      const cells = [
+        [`#${r.id}`, ""],
+        [sessLabel, r.umo || ""],
+        [r.sender, ""],
+        [(r.preview || "").slice(0, 28), r.preview || ""],
+        [`${r.age}s`, ""],
+      ];
+      for (const [text, tip] of cells) {
         const td = document.createElement("td");
-        td.textContent = c;
+        td.textContent = text;
+        if (tip) td.title = tip;
         tr.append(td);
       }
       rows.append(tr);
@@ -375,6 +436,80 @@ async function clearQueue() {
   }
 }
 
+// ---------------- 全局永久记忆
+function renderGlobalNotes() {
+  const host = $("globalNoteList");
+  if (!host) return;
+  host.innerHTML = "";
+  if ($("globalNotesCount")) {
+    $("globalNotesCount").textContent = `${globalNotes.length}/30 条`;
+  }
+  if (!globalNotes.length) {
+    host.innerHTML = '<div class="meta" style="padding:4px 2px;">暂无全局永久记忆，可在下方添加，或在群里发 <code>/gate 记住 内容</code>。</div>';
+    return;
+  }
+  globalNotes.forEach((text, idx) => {
+    const row = document.createElement("div");
+    row.className = "note-row";
+    const num = document.createElement("span");
+    num.className = "note-idx";
+    num.textContent = `${idx + 1}.`;
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.value = text;
+    inp.maxLength = 200;
+    inp.addEventListener("input", () => { globalNotes[idx] = inp.value; });
+    const del = document.createElement("button");
+    del.className = "ghost danger sm";
+    del.type = "button";
+    del.textContent = "删除";
+    del.addEventListener("click", () => {
+      globalNotes.splice(idx, 1);
+      renderGlobalNotes();
+    });
+    row.append(num, inp, del);
+    host.append(row);
+  });
+}
+
+async function loadGlobalNotes() {
+  try {
+    const data = await apiGet("memory/global");
+    globalNotes = Array.isArray(data.items) ? data.items.slice() : [];
+    renderGlobalNotes();
+  } catch (error) {
+    toast("全局记忆加载失败：" + (error.message || error));
+  }
+}
+
+function addGlobalNoteItem() {
+  const inp = $("newGlobalNote");
+  const text = (inp ? inp.value : "").trim();
+  if (!text) return toast("请先输入要记住的内容");
+  if (globalNotes.length >= 30) return toast("最多保存 30 条全局记忆");
+  globalNotes.push(text.slice(0, 200));
+  inp.value = "";
+  renderGlobalNotes();
+}
+
+async function saveGlobalNotes() {
+  const pending = ($("newGlobalNote") ? $("newGlobalNote").value : "").trim();
+  if (pending && globalNotes.length < 30) {
+    globalNotes.push(pending.slice(0, 200));
+    $("newGlobalNote").value = "";
+  }
+  const clean = globalNotes.map((s) => String(s || "").trim()).filter(Boolean);
+  try {
+    const r = await apiPost("memory/global/save", { items: clean });
+    globalNotes = Array.isArray(r.items) ? r.items.slice() : clean;
+    renderGlobalNotes();
+    toast(`全局永久记忆已保存（${globalNotes.length} 条）`);
+    loadState();
+  } catch (error) {
+    toast("保存失败：" + (error.message || error));
+  }
+}
+
 // ---------------- 长期记忆
 function renderMemory() {
   const sel = $("umo");
@@ -392,7 +527,8 @@ function renderMemory() {
   for (const item of memoryItems) {
     const opt = document.createElement("option");
     opt.value = item.umo;
-    opt.textContent = `${item.umo} (${item.members}人 / ${item.topics}话题)`;
+    opt.title = item.umo;
+    opt.textContent = `${item.umo_label || item.umo} (${item.members}人 / ${item.topics}话题)`;
     sel.append(opt);
   }
   sel.value = currentUmo && memoryItems.some((x) => x.umo === currentUmo)
@@ -739,6 +875,7 @@ $("sessionSel").addEventListener("change", () => {
   loadTrace();
 });
 $("refreshSessions").addEventListener("click", loadSessions);
+$("renameSession").addEventListener("click", renameCurrentSession);
 $("timeline").addEventListener("scroll", () => {
   const el = $("timeline");
   stickBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 48;
@@ -748,9 +885,28 @@ $("colsSel").addEventListener("change", () => {
   savePrefs();
   renderStrip(lastStripData);
 });
+$("prefsAll").addEventListener("click", () => {
+  prefs.keys = STATUS_CARDS.map((c) => c[0]);
+  savePrefs();
+  buildPrefs();
+  renderStrip(lastStripData);
+});
+$("prefsDefault").addEventListener("click", () => {
+  prefs.cols = 0;
+  prefs.keys = DEFAULT_KEYS.slice();
+  savePrefs();
+  buildPrefs();
+  renderStrip(lastStripData);
+});
 $("autoTrace").addEventListener("change", startTimers);
 $("refreshQueue").addEventListener("click", loadQueue);
 $("clearQueue").addEventListener("click", clearQueue);
+$("reloadGlobal").addEventListener("click", loadGlobalNotes);
+$("addGlobalNote").addEventListener("click", addGlobalNoteItem);
+$("newGlobalNote").addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); addGlobalNoteItem(); }
+});
+$("saveGlobalNotes").addEventListener("click", saveGlobalNotes);
 $("umo").addEventListener("change", loadMemorySelected);
 $("save").addEventListener("click", saveMemory);
 $("formatMem").addEventListener("click", formatMemoryJson);

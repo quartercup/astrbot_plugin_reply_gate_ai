@@ -86,6 +86,9 @@ FORMAT_HINT = """
 - 明确回复某一条消息时，可在开头写 `[RE:#编号]`，系统发送前会自动剥离；不确定则不写。
 - 明确对某位群友说话时，可在开头写 `@昵称`（须与记录中的昵称一致），系统会转为真实 @；不要随意装饰性 @，也不要 @ 自己。
 
+【拍一拍规则】
+- 当消息出现「A 拍了拍 B + 后缀」（如“A 拍了拍 bot 被拍扁了”“A 拍了拍 bot 的狗头”）时：A 是动手拍人的人，B 才是被拍和承受后缀动作的对象；如果 B 是你（你的昵称），那么“被拍扁/被摸头/被戳”等动作都是发生在你身上，不是 A 身上。
+
 【输出规范】
 - 严禁输出 Markdown 语法（代码块、反引号、**加粗**、`![...](...)` 或裸 URL），聊天端不会渲染。
 - 如需发图，只能使用下方明确告知的标记；未告知的标记不要自行编造。"""
@@ -974,6 +977,11 @@ class ReplyGate(Star):
         self._dbg_buf: deque = deque(maxlen=400)   # 后台追踪：真发给模型的东西
         self._dbg_seq = 0
         self._dbg_rev = 0
+        self._global_notes: list[str] = []      # 全局永久记忆（不随聊天滚动清空）
+        self._group_names: dict[str, str] = {}  # umo -> 群名/会话显示名
+        self._group_name_tried: set[str] = set()
+        self._active_preset = ""                # 当前生效的预设名
+        self._started_at = time.time()
         self._rng = random.random
         self._clock = time.monotonic
         self._log = getattr(self, "logger", None) or _api_logger
@@ -982,6 +990,9 @@ class ReplyGate(Star):
                 (f"/{PLUGIN_DIR}/memory/list", self.api_memory_list, ["GET"], "记忆列表"),
                 (f"/{PLUGIN_DIR}/memory/save", self.api_memory_save, ["POST"], "保存记忆"),
                 (f"/{PLUGIN_DIR}/memory/clear", self.api_memory_clear, ["POST"], "清空记忆"),
+                (f"/{PLUGIN_DIR}/memory/global", self.api_global_notes_get, ["GET"], "全局永久记忆"),
+                (f"/{PLUGIN_DIR}/memory/global/save", self.api_global_notes_save, ["POST"], "保存全局永久记忆"),
+                (f"/{PLUGIN_DIR}/session/rename", self.api_session_rename, ["POST"], "设置会话名称"),
                 (f"/{PLUGIN_DIR}/preset/list", self.api_preset_list, ["GET"], "预设列表"),
                 (f"/{PLUGIN_DIR}/preset/save", self.api_preset_save, ["POST"], "保存预设"),
                 (f"/{PLUGIN_DIR}/preset/load", self.api_preset_load, ["POST"], "加载预设"),
@@ -1035,9 +1046,30 @@ class ReplyGate(Star):
                 try:
                     self._raw_cfg = self._preset_cfg(json.loads(data))
                     self.cfg = Config(self._raw_cfg)
+                    self._active_preset = active
                     self._log.info("reply_gate 已载入预设：%s", active)
                 except Exception:  # noqa: BLE001
                     self._log.warning("reply_gate 预设「%s」损坏，用当前配置", active)
+        try:
+            raw_notes = await self.queue.get_meta("global_notes")
+            if raw_notes:
+                parsed = json.loads(raw_notes)
+                if isinstance(parsed, list):
+                    self._global_notes = self._clean_global_notes(parsed)
+        except Exception:  # noqa: BLE001
+            self._global_notes = []
+        try:
+            raw_gnames = await self.queue.get_meta("group_names")
+            if raw_gnames:
+                parsed_g = json.loads(raw_gnames)
+                if isinstance(parsed_g, dict):
+                    self._group_names = {
+                        str(k): str(v).strip()[:40]
+                        for k, v in parsed_g.items()
+                        if str(k).strip() and str(v).strip()
+                    }
+        except Exception:  # noqa: BLE001
+            self._group_names = {}
         c = self.cfg
         self._log.info(
             "reply_gate v%s 已加载 | p=%.3f quiet=%.1fs maxWait=%.1fs timeout=%.0fs "
@@ -1150,6 +1182,7 @@ class ReplyGate(Star):
             return
 
         ch = self._channel(umo)
+        self._maybe_resolve_group_name(event, umo)
         text = (event.message_str or "").strip()
         # 平台可能把开头的机器人名字（唤醒词）吃掉，用原始文本补回来
         raw_text = self._raw_text(event)
@@ -1994,6 +2027,9 @@ class ReplyGate(Star):
         system = self._prompt("prompt_detect", DETECT_PROMPT).format(
             names="、".join(self.cfg.bot_names) or "机器人")
         input_text = "\n".join(lines)[-1600:]
+        global_note = self._global_memory_note()
+        if global_note:
+            input_text = input_text + "\n\n" + global_note[:400]
         raw, rec, elapsed = await self._call_aux_llm(
             "语境判断 Y/N", system, input_text,
             umo=ch.umo, temperature=self.cfg.ai_temperature,
@@ -2069,6 +2105,9 @@ class ReplyGate(Star):
             prompt = prompt + "\n\n" + template_note
         if memory_note:
             prompt = prompt + "\n\n" + memory_note
+        global_note = self._global_memory_note()
+        if global_note:
+            prompt = prompt + "\n\n" + global_note
         # 召唤提示只跟着触发它的那条消息走，别串到别的轮
         if (ch.summon_note and ch.summon_note_id
                 and ch.summon_note_id in (getattr(ch, "_batch_ids", None) or [])
@@ -2510,6 +2549,13 @@ class ReplyGate(Star):
     def _format_hint(self) -> str:
         """按当前开关拼格式提示：没开的功能不教模型写标记。"""
         parts = [FORMAT_HINT]
+        names = [n for n in self.cfg.bot_names if n]
+        if names:
+            parts.append(
+                "\n\n【你的群内称呼】\n- 你在群里的昵称/称呼是："
+                + "、".join(names)
+                + "（群友 @ 这些名字、直接叫这些名字、或拍了拍这些名字时，对象都是你本人）。"
+            )
         if self.cfg.ai_search_enabled and self.cfg.ai_model_search:
             parts.append(HINT_MODEL_SEARCH)
         if self.cfg.sticker_enabled:
@@ -2932,9 +2978,11 @@ class ReplyGate(Star):
                 except Exception:  # noqa: BLE001
                     return "预设内容坏了，没切换。"
                 await self.queue.set_meta("active_preset", name)
+                self._active_preset = name
                 return f"已切到预设「{name}」（重启后仍然生效）。"
             if act in ("reset", "恢复", "清除"):
                 await self.queue.set_meta("active_preset", "")
+                self._active_preset = ""
                 self._restore_base_cfg()
                 return "已恢复为配置面板默认配置。"
             if act in ("del", "删除", "d"):
@@ -2943,6 +2991,7 @@ class ReplyGate(Star):
                 await self.queue.del_preset(name)
                 if await self.queue.get_meta("active_preset") == name:
                     await self.queue.set_meta("active_preset", "")
+                    self._active_preset = ""
                     self._restore_base_cfg()
                 return f"已删除预设「{name}」。"
             rows = await self.queue.list_presets()
@@ -2954,6 +3003,11 @@ class ReplyGate(Star):
                 for r in rows[:10])
             return f"预设：{names}"
 
+        if arg in ("note", "notes", "记住", "备忘", "global"):
+            if not is_admin:
+                return "这个只有管理员能改。"
+            return await self._cmd_global_note(parts)
+
         if arg in ("memory", "记忆"):
             if not is_admin:
                 return "这个你也想看？"
@@ -2961,10 +3015,11 @@ class ReplyGate(Star):
                 ch.memory = None
                 ch.mem_since = 0
                 await self.queue.clear_memory(ch.umo)
-                return "记忆清空了。"
+                return "当前会话滚动记忆已清空（全局永久记忆不受影响）。"
             note = self._memory_note(ch)
-            if note:
-                return note
+            gnote = self._global_memory_note()
+            if note or gnote:
+                return "\n\n".join(x for x in (note, gnote) if x)
             if not self.cfg.memory_enabled:
                 return "记忆功能是关的（⑦ 长期记忆）。"
             return (f"还没生成过记忆：已攒 {ch.mem_since}/{self.cfg.memory_every} 条，"
@@ -3032,7 +3087,69 @@ class ReplyGate(Star):
             return f"见过的：{body}"
 
         return ("用法：/gate status|on|off|ai on|off|prob 0.2|active 120|"
-                "memory|preset|search 词|tpl|members　/line")
+                "note(记住)|memory|preset|search 词|tpl|members　/line")
+
+    async def _cmd_global_note(self, parts: list[str]) -> str:
+        """管理员全局永久记忆指令：不随聊天滚动清空，追加在每次 prompt 末尾。"""
+        if len(parts) <= 2 or parts[2].lower() in ("list", "ls", "查看", "l"):
+            if not self._global_notes:
+                return ("全局永久记忆为空。\n"
+                        "用法：/gate 记住 内容  |  /gate note set 序号 新内容  |  /gate note del 序号")
+            lines = [f"全局永久记忆（{len(self._global_notes)} 条，不会滚动清空）："]
+            for i, item in enumerate(self._global_notes, 1):
+                lines.append(f"{i}. {item}")
+            return "\n".join(lines)
+
+        act = parts[2].lower()
+        if act in ("clear", "清空"):
+            removed = len(self._global_notes)
+            self._global_notes = []
+            await self._save_global_notes()
+            return f"已清空全部 {removed} 条全局永久记忆。"
+
+        if act in ("del", "rm", "delete", "删", "删除"):
+            if len(parts) < 4:
+                return "用法：/gate note del 序号"
+            try:
+                idx = int(parts[3])
+            except ValueError:
+                return "序号请填数字，比如 /gate note del 1"
+            if idx < 1 or idx > len(self._global_notes):
+                return f"没有第 {idx} 条（当前共 {len(self._global_notes)} 条）。"
+            removed = self._global_notes.pop(idx - 1)
+            await self._save_global_notes()
+            return f"已删除第 {idx} 条：{removed}"
+
+        if act in ("set", "edit", "改", "修改"):
+            if len(parts) < 5:
+                return "用法：/gate note set 序号 新内容"
+            try:
+                idx = int(parts[3])
+            except ValueError:
+                return "序号请填数字，比如 /gate note set 1 我的昵称叫小橘"
+            if idx < 1 or idx > len(self._global_notes):
+                return f"没有第 {idx} 条（当前共 {len(self._global_notes)} 条）。"
+            content = " ".join(parts[4:]).strip()[:200]
+            if not content:
+                return "新内容不能为空。"
+            self._global_notes[idx - 1] = content
+            await self._save_global_notes()
+            return f"已修改第 {idx} 条：{content}"
+
+        if act in ("add", "加", "新增"):
+            content = " ".join(parts[3:]).strip()[:200]
+        else:
+            # 快捷用法：/gate 记住 我的昵称叫小橘
+            content = " ".join(parts[2:]).strip()[:200]
+        if not content:
+            return "用法：/gate 记住 要记住的内容"
+        if content in self._global_notes:
+            return f"这条已经在全局记忆里了（第 {self._global_notes.index(content) + 1} 条）。"
+        if len(self._global_notes) >= 30:
+            return "全局永久记忆已满 30 条，请先删除或修改旧条目。"
+        self._global_notes.append(content)
+        await self._save_global_notes()
+        return f"已记住（第 {len(self._global_notes)} 条，全局永久生效）：{content}"
 
     async def _cmd_line(self, parts: list[str], is_admin: bool) -> str:
         if not is_admin:
@@ -4271,6 +4388,7 @@ class ReplyGate(Star):
         self._raw_cfg = cfg
         self.cfg = Config(cfg)
         await self.queue.set_meta("active_preset", name)
+        self._active_preset = name
         self._log.info("reply_gate 已切换预设：%s", name)
         return json_response({"loaded": name})
 
@@ -4282,12 +4400,14 @@ class ReplyGate(Star):
         await self.queue.del_preset(name)
         if await self.queue.get_meta("active_preset") == name:
             await self.queue.set_meta("active_preset", "")
+            self._active_preset = ""
             self._restore_base_cfg()
         return json_response({"deleted": name})
 
     async def api_preset_reset(self):
         """清除当前生效预设，立刻恢复为配置面板中的参数。"""
         await self.queue.set_meta("active_preset", "")
+        self._active_preset = ""
         self._restore_base_cfg()
         self._log.info("reply_gate 已恢复为配置面板默认值")
         return json_response({"reset": True})
@@ -4348,7 +4468,7 @@ class ReplyGate(Star):
                 "kind": rec["kind"],
                 "title": rec["title"],
                 "umo": rec.get("umo", ""),
-                "umo_label": (self._umo_label(rec["umo"] or "")
+                "umo_label": (self._session_label(rec["umo"] or "")
                               if rec.get("umo") else ""),
                 "status": rec["status"],
                 "elapsed": rec["elapsed"],
@@ -4373,6 +4493,7 @@ class ReplyGate(Star):
         items = [{
             "id": r["id"],
             "umo": r["umo"],
+            "umo_label": self._session_label(r["umo"]),
             "sender": r["sender"],
             "preview": r["preview"],
             "age": int(max(0.0, now - float(r["created_at"]))),
@@ -4396,14 +4517,16 @@ class ReplyGate(Star):
         for umo in self.cfg.whitelist:
             if not umo or umo == "*" or umo.endswith("*"):
                 continue
-            items[umo] = {"umo": umo, "label": self._umo_label(umo),
+            items[umo] = {"umo": umo, "label": self._session_label(umo),
+                          "group_name": self._group_names.get(umo, ""),
                           "whitelist": True, "active": False,
                           "rounds": 0, "memory": False, "last_reply_ago": -1}
         for umo, ch in self.channels.items():
             if not umo:
                 continue
             row = items.setdefault(umo, {
-                "umo": umo, "label": self._umo_label(umo),
+                "umo": umo, "label": self._session_label(umo),
+                "group_name": self._group_names.get(umo, ""),
                 "whitelist": False, "active": False,
                 "rounds": 0, "memory": False, "last_reply_ago": -1})
             row["rounds"] = len(ch.rounds)
@@ -4416,15 +4539,43 @@ class ReplyGate(Star):
                 if not umo:
                     continue
                 row = items.setdefault(umo, {
-                    "umo": umo, "label": self._umo_label(umo),
+                    "umo": umo, "label": self._session_label(umo),
+                    "group_name": self._group_names.get(umo, ""),
                     "whitelist": False, "active": False,
                     "rounds": 0, "memory": False, "last_reply_ago": -1})
                 row["memory"] = True
         except Exception:  # noqa: BLE001
             pass
+        # 对尚未缓存名称的群聊，尝试通过平台适配器静默补全群名称
+        for umo, row in items.items():
+            if not self._group_names.get(umo) and umo not in self._group_name_tried:
+                name = await self._fetch_group_name_via_platform(umo)
+                if name:
+                    row["label"] = self._session_label(umo)
+                    row["group_name"] = name
         ordered = sorted(items.values(),
                          key=lambda r: (not r["whitelist"], r["umo"]))
         return json_response({"items": ordered, "default": self._view_umo()})
+
+    async def api_session_rename(self):
+        """手动设置或清除某个会话的显示名称（群名备注）。"""
+        payload = await request.json(default={})
+        umo = str(payload.get("umo") or "").strip()
+        name = str(payload.get("name") or "").strip()[:40]
+        if not umo:
+            return error_response("缺少 umo", status_code=400)
+        if name:
+            self._group_names[umo] = name
+        else:
+            self._group_names.pop(umo, None)
+            self._group_name_tried.discard(umo)
+        await self._save_group_names()
+        return json_response({
+            "saved": True,
+            "umo": umo,
+            "name": name,
+            "label": self._session_label(umo),
+        })
 
     async def api_status(self):
         umo = self._view_umo(str(request.query.get("umo", "") or ""))
@@ -4438,10 +4589,14 @@ class ReplyGate(Star):
         split_label = self.cfg.split_mode if self.cfg.split_enabled else "关"
         image_label = ("图门" if self.cfg.ai_image_gate
                        else "直传" if self.cfg.ai_vision_passthrough else "关")
+        prob = ch.prob if ch.prob is not None else self.cfg.probability
+        ch_state = ("生成中" if ch.busy else
+                    "判断中" if ch.detecting else
+                    "缓冲中" if ch.waiting else "空闲")
         return json_response({
             "version": PLUGIN_VERSION,
             "umo": umo,
-            "umo_label": self._umo_label(umo),
+            "umo_label": self._session_label(umo),
             "ai": self._ai_on,
             "enabled": ch.enabled,
             "queue": await self.queue.count(),
@@ -4451,12 +4606,25 @@ class ReplyGate(Star):
             "memory": ch.mem_since,
             "memory_since": ch.mem_since,
             "memory_every": self.cfg.memory_every,
+            "global_notes": len(self._global_notes),
             "split": split_label,
             "split_mode": split_label,
             "image_gate": image_label,
             "image_mode": image_label,
             "search": "开" if self.cfg.ai_search_enabled else "关",
             "busy": ch.busy,
+            "ch_state": ch_state,
+            "pending": len(ch.pending),
+            "rounds": len(ch.rounds),
+            "prob": prob,
+            "ai_sample": self.cfg.ai_sample,
+            "templates": len(self._templates()),
+            "members": len(self._members),
+            "sessions_count": len(self.channels),
+            "provider": self._last_provider_label or "-",
+            "preset": self._active_preset or "配置面板",
+            "bot_names": "、".join(self.cfg.bot_names) or "-",
+            "uptime": int(max(0.0, time.time() - self._started_at)),
             "inflight": self._inflight,
             "last_reply_ago": (int(self._clock() - ch.last_reply_at)
                                if ch.last_reply_at else -1),
@@ -4531,12 +4699,59 @@ class ReplyGate(Star):
                 data = {}
             items.append({
                 "umo": row["umo"],
+                "umo_label": self._session_label(row["umo"]),
                 "updated_at": int(row["updated_at"] or 0),
                 "members": len(data.get("members") or []),
                 "topics": len(data.get("topics") or []),
                 "data": data,
             })
         return json_response({"items": items})
+
+    async def api_global_notes_get(self):
+        return json_response({"items": list(self._global_notes), "max": 30})
+
+    async def api_global_notes_save(self):
+        payload = await request.json(default={})
+        raw = payload.get("items")
+        if isinstance(raw, str):
+            raw = [line for line in raw.splitlines()]
+        if not isinstance(raw, list):
+            return error_response("items 必须是数组", status_code=400)
+        self._global_notes = self._clean_global_notes(raw)
+        await self._save_global_notes()
+        self._log.info("reply_gate 全局永久记忆已保存：%d 条", len(self._global_notes))
+        return json_response({"saved": True, "items": list(self._global_notes)})
+
+    @staticmethod
+    def _clean_global_notes(items: list) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in items:
+            text = str(raw or "").strip()[:200]
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            out.append(text)
+            if len(out) >= 30:
+                break
+        return out
+
+    async def _save_global_notes(self) -> None:
+        try:
+            await self.queue.set_meta(
+                "global_notes",
+                json.dumps(self._global_notes, ensure_ascii=False),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate 保存全局永久记忆失败：%s", exc)
+
+    def _global_memory_note(self) -> str:
+        if not self._global_notes:
+            return ""
+        lines = ["[全局永久记忆（长期有效，不可遗忘）]"]
+        for i, item in enumerate(self._global_notes, 1):
+            lines.append(f"{i}. {item}")
+        return "\n".join(lines)
 
     async def api_memory_save(self):
         payload = await request.json(default={})
@@ -5044,6 +5259,125 @@ class ReplyGate(Star):
                "私聊" if "friend" in low else kind or "会话")
         platform = parts[0] if len(parts) > 2 else ""
         return f"{platform} {tag} {sid}".strip()
+
+    def _session_label(self, umo: str) -> str:
+        """优先显示已解析或手动备注的群名称/会话名，未获取到时回退到 _umo_label。"""
+        if not umo:
+            return "（未选择会话）"
+        name = (self._group_names.get(umo) or "").strip()
+        if name:
+            return name
+        return self._umo_label(umo)
+
+    async def _save_group_names(self) -> None:
+        try:
+            await self.queue.set_meta(
+                "group_names",
+                json.dumps(self._group_names, ensure_ascii=False),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate 保存会话名称缓存失败：%s", exc)
+
+    def _remember_group_name(self, umo: str, name: str) -> None:
+        clean = str(name or "").strip()[:40]
+        if not umo or not clean:
+            return
+        if self._group_names.get(umo) == clean:
+            return
+        self._group_names[umo] = clean
+        try:
+            asyncio.get_running_loop().create_task(self._save_group_names())
+        except RuntimeError:
+            pass
+
+    def _maybe_resolve_group_name(self, event: AstrMessageEvent, umo: str) -> None:
+        """收到消息时尽量零开销提取群名/私聊名，缺失时后台调一次 get_group()。"""
+        if not umo or self._group_names.get(umo):
+            return
+        try:
+            if event.is_private_chat():
+                name = (event.get_sender_name() or "").strip()
+                if name:
+                    self._remember_group_name(umo, name)
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        # 1) 直接从事件对象里尝试读取群名称
+        msg_obj = getattr(event, "message_obj", None)
+        grp = getattr(msg_obj, "group", None)
+        gname = str(getattr(grp, "group_name", "") or "").strip()
+        if not gname:
+            raw = getattr(msg_obj, "raw_message", None)
+            if isinstance(raw, dict):
+                gname = str(raw.get("group_name") or "").strip()
+        if gname:
+            self._remember_group_name(umo, gname)
+            return
+        # 2) 后台调一次 event.get_group()（OneBot v11 get_group_info）
+        if umo in self._group_name_tried:
+            return
+        getter = getattr(event, "get_group", None)
+        if not callable(getter):
+            return
+        self._group_name_tried.add(umo)
+        try:
+            asyncio.get_running_loop().create_task(
+                self._fetch_group_name_from_event(event, umo)
+            )
+        except RuntimeError:
+            pass
+
+    async def _fetch_group_name_from_event(self, event: AstrMessageEvent,
+                                           umo: str) -> None:
+        try:
+            grp = await asyncio.wait_for(event.get_group(), timeout=3.0)
+            gname = str(getattr(grp, "group_name", "") or "").strip()
+            if gname:
+                self._group_names[umo] = gname[:40]
+                await self._save_group_names()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _fetch_group_name_via_platform(self, umo: str) -> str:
+        """管理页加载会话列表时，对尚未缓存群名的白名单群尝试调 OneBot get_group_info。"""
+        if not umo or "group" not in umo.lower():
+            return ""
+        self._group_name_tried.add(umo)
+        parts = umo.split(":")
+        if len(parts) < 3:
+            return ""
+        platform_id, gid = parts[0], parts[-1]
+        if not gid:
+            return ""
+        pm = getattr(self.context, "platform_manager", None)
+        if pm is None:
+            return ""
+        insts = getattr(pm, "platform_insts", None) or []
+        for inst in insts:
+            try:
+                meta = inst.meta() if callable(getattr(inst, "meta", None)) else None
+                pid = str(getattr(meta, "id", "") or getattr(inst, "client_self_id", "") or "")
+                if pid != platform_id:
+                    continue
+                client = inst.get_client() if callable(getattr(inst, "get_client", None)) else None
+                api = getattr(client, "api", None)
+                caller = getattr(api, "call_action", None)
+                if not callable(caller):
+                    continue
+                api_gid = int(gid) if gid.isdigit() else gid
+                info = await asyncio.wait_for(
+                    caller("get_group_info", group_id=api_gid),
+                    timeout=2.0,
+                )
+                if isinstance(info, dict):
+                    gname = str(info.get("group_name") or "").strip()
+                    if gname:
+                        self._group_names[umo] = gname[:40]
+                        await self._save_group_names()
+                        return self._group_names[umo]
+            except Exception:  # noqa: BLE001
+                continue
+        return ""
 
     def _in_scope(self, event: AstrMessageEvent, umo: str) -> bool:
         if event.is_private_chat() and not self.cfg.enable_private:
