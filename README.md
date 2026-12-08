@@ -3,7 +3,7 @@
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>=4.0,<5`）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
 
 > [!IMPORTANT]
-> **前置依赖**：本插件**仅支持 OneBot v11 协议**，且需配合 **AstrWeChat** 使用；脱离 AstrWeChat 或非 OneBot v11 协议无法正常使用。
+> **前置依赖**：本插件**仅支持 OneBot v11 协议**，且需配合 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 使用；脱离 AstrWeChat 或非 OneBot v11 协议无法正常使用。
 
 ---
 
