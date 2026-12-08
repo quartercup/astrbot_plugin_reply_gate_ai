@@ -4319,10 +4319,14 @@ class ReplyGate(Star):
                 return event.plain_result(text)
         if not uid and image_path:
             try:
-                from astrbot.api.message_components import Image, Plain
+                import astrbot.api.message_components as _mc
 
-                return event.chain_result(
-                    [Plain(" " + text), Image.fromFileSystem(image_path)])
+                p = pathlib.Path(image_path).resolve()
+                FileCls = getattr(_mc, "File", None)
+                media = (FileCls(name=p.name, file=str(p))
+                         if p.suffix.lower() == ".gif" and FileCls is not None
+                         else _mc.Image.fromFileSystem(image_path))
+                return event.chain_result([_mc.Plain(" " + text), media])
             except Exception:  # noqa: BLE001
                 return event.plain_result(text)
         if not uid:
@@ -4331,14 +4335,19 @@ class ReplyGate(Star):
         if not text.strip():
             text = " "
         try:
-            from astrbot.api.message_components import At, Image, Plain
+            import astrbot.api.message_components as _mc
 
             chain = []
             if uid:
-                chain.append(At(qq=uid))
-            chain.append(Plain(" " + text))
+                chain.append(_mc.At(qq=uid))
+            chain.append(_mc.Plain(" " + text))
             if image_path:
-                chain.append(Image.fromFileSystem(image_path))
+                p = pathlib.Path(image_path).resolve()
+                FileCls = getattr(_mc, "File", None)
+                media = (FileCls(name=p.name, file=str(p))
+                         if p.suffix.lower() == ".gif" and FileCls is not None
+                         else _mc.Image.fromFileSystem(image_path))
+                chain.append(media)
             return event.chain_result(chain)
         except Exception:  # noqa: BLE001 - 老版本或平台不支持 At 段
             return event.plain_result(f"@{uid} {text}")
