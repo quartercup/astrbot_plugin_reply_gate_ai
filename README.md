@@ -1,4 +1,4 @@
-# 灵犀群聊 · AI 拟人插话（`astrbot_plugin_reply_gate_ai` v2.3.0）
+# 灵犀群聊 · AI 拟人插话（`astrbot_plugin_reply_gate_ai` v2.3.1）
 
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>=4.0,<5`）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
 

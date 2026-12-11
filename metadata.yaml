@@ -3,7 +3,7 @@ display_name: 灵犀群聊 · AI 拟人插话
 desc: 让轻量 AI 根据群聊上下文决定是否开口，由 AstrBot 对话模型生成回复；支持防刷屏合并、分段发送、图片门控、原生语音直传与 STT、用户头像选择性识别、联网检索、双层长期记忆与 Web 管理页。
 short_desc: 轻量 AI 判语境决定是否插话，多模态听语音看图识头像，打造拟人群聊体验。
 author: quartercup
-version: 2.3.0
+version: 2.3.1
 astrbot_version: ">=4.0,<5"
 repo: https://github.com/quartercup/astrbot_plugin_reply_gate_ai
 social_link: https://github.com/quartercup
