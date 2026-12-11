@@ -17,7 +17,6 @@ from contextlib import contextmanager
 import hashlib
 import inspect
 import json
-import logging
 import math
 import pathlib
 import random
@@ -31,6 +30,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 
@@ -38,11 +38,6 @@ try:
     from astrbot.api.web import error_response, json_response, request
 except Exception:  # pragma: no cover - 老版本没有 web API
     error_response = json_response = request = None
-
-try:  # v4 起 astrbot.api 暴露模块级 logger
-    from astrbot.api import logger as _api_logger
-except Exception:  # pragma: no cover - 老版本兜底
-    _api_logger = logging.getLogger("astrbot")
 
 PLUGIN_DIR = "astrbot_plugin_reply_gate_ai"
 _SECRET_KEYS = ("ai_api_key", "image_gen_api_key", "ai_voice_api_key",
@@ -75,7 +70,7 @@ def _load_avatar_sync():
         spec.loader.exec_module(mod)
     except Exception as exc:  # noqa: BLE001
         _sys.modules.pop(mod_name, None)
-        _api_logger.warning("reply_gate 加载 avatar_sync.py 失败：%s", exc)
+        logger.warning("reply_gate 加载 avatar_sync.py 失败：%s", exc)
         return None
     return mod
 
@@ -714,7 +709,7 @@ class QueueStore:
             self._init()
             self.ok = True
         except Exception:  # noqa: BLE001 - 数据库挂了也不能让插件起不来
-            logging.getLogger("astrbot").exception("reply_gate 队列库初始化失败")
+            logger.exception("reply_gate 队列库初始化失败")
 
     # -- 同步底层
     @contextmanager
@@ -1096,7 +1091,7 @@ class ReplyGate(Star):
         self._started_at = time.time()
         self._rng = random.random
         self._clock = time.monotonic
-        self._log = getattr(self, "logger", None) or _api_logger
+        self._log = getattr(self, "logger", None) or logger
         if context is not None and hasattr(context, "register_web_api"):
             for route, handler, methods, desc in (
                 (f"/{PLUGIN_DIR}/memory/list", self.api_memory_list, ["GET"], "记忆列表"),
