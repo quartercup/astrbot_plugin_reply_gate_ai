@@ -29,6 +29,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
@@ -44,7 +45,39 @@ except Exception:  # pragma: no cover - 老版本兜底
     _api_logger = logging.getLogger("astrbot")
 
 PLUGIN_DIR = "astrbot_plugin_reply_gate_ai"
-_SECRET_KEYS = ("ai_api_key", "image_gen_api_key")
+_SECRET_KEYS = ("ai_api_key", "image_gen_api_key", "ai_voice_api_key",
+                "avatar_wechat_db_key")
+
+
+def _load_avatar_sync():
+    """加载同目录的 avatar_sync.py（兼容包导入与单文件 spec 导入）。"""
+    try:
+        from . import avatar_sync as _mod
+        return _mod
+    except Exception:  # noqa: BLE001
+        pass
+    import importlib.util
+    import sys as _sys
+
+    mod_name = f"{__name__}_avatar_sync"
+    cached = _sys.modules.get(mod_name)
+    if cached is not None:
+        return cached
+    path = pathlib.Path(__file__).with_name("avatar_sync.py")
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    _sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as exc:  # noqa: BLE001
+        _sys.modules.pop(mod_name, None)
+        _api_logger.warning("reply_gate 加载 avatar_sync.py 失败：%s", exc)
+        return None
+    return mod
 
 
 def _read_version() -> str:
@@ -183,6 +216,25 @@ VISION_PROMPT = """用不超过 120 字描述这张图片，供看不到图的�
 
 只输出描述本身，不要寒暄或分条编号。"""
 
+VOICE_PROMPT = """请将这段语音精确转写为文字，只输出说话原话，不要解释、不要加引号或前后缀。"""
+
+AVATAR_GATE_PROMPT = """下面是一段最近的群聊记录，以及当前有头像档案的成员列表。
+回复模型默认看不到任何人的头像图片（包括你自己的头像）。
+请判断：为了自然回应最新消息，回复模型现在是否需要亲眼看到某些成员（或你自己）的头像？
+- 若话题与头像、外貌、情头、换头像、头像角色/画风无关，或不需要看图就能回答，只输出：NONE
+- 若需要查看，只输出对应成员的编号（如 1 或 1,2），最多 {max_n} 个，不要输出解释。
+- 注意：标注「（你自己/机器人本人）」的是你自己的头像；当群友问“你的头像是什么 / 你头像长啥样”等涉及你自己头像的话题时，务必选上这一项。"""
+
+AVATAR_DESC_PROMPT = """用不超过 35 字简述这个用户头像的画面主体、角色（若能认出）或风格，只输出描述本身，不要寒暄。"""
+
+_AVATAR_HINT_RE = re.compile(
+    r"头像|情头|换头|头图|肖像|头贴|avatar|pfp|"
+    r"长啥样|长什么样|帅不帅|好看吗|配不配|像谁|画风|认人|"
+    r"看(?:下|一下)?我|看我(?:新|这|的)|看(?:下|一下)?他|看(?:下|一下)?她|"
+    r"换了新|新换的|用的什么|啥角色|什么角色",
+    re.IGNORECASE,
+)
+
 FAIL_PROMPT = """你刚才想回复下面这几条群聊消息，但生成超时没发出去。
 请结合最近群聊只说 1 句简短的话（≤30 字）：挑重点回应，或顺着最新话题自然接一句；可轻描淡写自嘲卡了一下，但不要解释技术原因或道歉。只输出发送正文。"""
 
@@ -249,6 +301,22 @@ DEFAULTS: dict[str, Any] = {
     "ai_vision_max_images": 2,
     "ai_image_ttl": 120.0,
     "ai_image_gate": True,
+    "ai_voice_enabled": True,
+    "ai_voice_passthrough": False,
+    "ai_voice_mode": "auto",
+    "ai_voice_api_base": "",
+    "ai_voice_api_key": "",
+    "ai_voice_model": "",
+    "ai_voice_max_count": 2,
+    "avatar_enabled": True,
+    "avatar_mode": "gate",
+    "avatar_describe_enabled": True,
+    "avatar_max_images": 2,
+    "avatar_dir": "",
+    "avatar_wechat_db_dir": "",
+    "avatar_wechat_db_key": "",
+    "avatar_wechat_sync_minutes": 30,
+    "avatar_qq_fallback": False,
     "ai_active_window": 120.0,
     "memory_enabled": True,
     "memory_every": 80,
@@ -466,6 +534,39 @@ class Config:
                                  10.0, 3600.0)
         self.ai_image_gate = bool(raw.get("ai_image_gate",
                                           DEFAULTS["ai_image_gate"]))
+        self.ai_voice_enabled = bool(raw.get("ai_voice_enabled",
+                                             DEFAULTS["ai_voice_enabled"]))
+        self.ai_voice_passthrough = bool(raw.get("ai_voice_passthrough",
+                                                 DEFAULTS["ai_voice_passthrough"]))
+        vmode = str(raw.get("ai_voice_mode")
+                    or DEFAULTS["ai_voice_mode"]).strip().lower()
+        self.ai_voice_mode = (
+            vmode if vmode in ("auto", "deepseek_asr", "whisper",
+                               "chat_audio", "astrbot_stt")
+            else "auto"
+        )
+        self.ai_voice_api_base = str(raw.get("ai_voice_api_base") or "").strip()
+        self.ai_voice_api_key = str(raw.get("ai_voice_api_key") or "").strip()
+        self.ai_voice_model = str(raw.get("ai_voice_model") or "").strip()
+        self.ai_voice_max_count = int(_num(raw, "ai_voice_max_count",
+                                           DEFAULTS["ai_voice_max_count"], 1, 4))
+        self.avatar_enabled = bool(raw.get("avatar_enabled",
+                                           DEFAULTS["avatar_enabled"]))
+        amode = str(raw.get("avatar_mode")
+                    or DEFAULTS["avatar_mode"]).strip().lower()
+        self.avatar_mode = amode if amode in ("gate", "always_desc") else "gate"
+        self.avatar_describe_enabled = bool(raw.get(
+            "avatar_describe_enabled", DEFAULTS["avatar_describe_enabled"]))
+        self.avatar_max_images = int(_num(raw, "avatar_max_images",
+                                          DEFAULTS["avatar_max_images"], 1, 4))
+        self.avatar_dir = str(raw.get("avatar_dir") or "").strip()
+        self.avatar_wechat_db_dir = str(raw.get("avatar_wechat_db_dir") or "").strip()
+        self.avatar_wechat_db_key = str(raw.get("avatar_wechat_db_key") or "").strip()
+        self.avatar_wechat_sync_minutes = int(_num(
+            raw, "avatar_wechat_sync_minutes",
+            DEFAULTS["avatar_wechat_sync_minutes"], 0, 1440))
+        self.avatar_qq_fallback = bool(raw.get("avatar_qq_fallback",
+                                               DEFAULTS["avatar_qq_fallback"]))
         self.ai_active_window = _num(raw, "ai_active_window",
                                      DEFAULTS["ai_active_window"], 0.0, 3600.0)
         self.memory_enabled = bool(raw.get("memory_enabled",
@@ -910,6 +1011,7 @@ class Channel:
     prob: float | None = None       # /gate prob 的临时覆盖
     last_reply_at: float = 0.0
     images: list[tuple[float, str]] = field(default_factory=list)  # (时间, 原图引用)
+    audios: list[tuple[float, str, str]] = field(default_factory=list)  # (时间, 发送者, 音频引用)
     # 改图三步：先说改图 → 发图 → 提要求，三个齐了才动手
     edit_wait_at: float = 0.0
     edit_wait_uid: str = ""
@@ -942,6 +1044,7 @@ class Channel:
     last_state: dict = field(default_factory=dict)    # 状态快照
     last_error: str = ""
     last_platform_id: str = ""
+    self_id: str = ""                                 # 机器人自身在本平台的 ID
     msglog: deque = field(default_factory=deque)      # 所有收到的消息（含未回复）
 
 
@@ -963,6 +1066,7 @@ class ReplyGate(Star):
         self._ai_override: bool | None = None   # /gate ai on|off 的临时覆盖
         self._active_override: float | None = None  # /gate active 的临时覆盖
         self._img_cache: dict[str, str] = {}    # 图片描述缓存（ref hash -> 描述）
+        self._voice_cache: dict[str, str] = {}  # 语音转写缓存（音频 sha1 -> 文本）
         self._sig_cache: dict[type, tuple[set[str], bool]] = {}
         self._inflight = 0
         self._last_provider_label = ""
@@ -972,6 +1076,9 @@ class ReplyGate(Star):
         self._image_jobs: dict[str, float] = {}   # 生图任务：prompt -> 开始时间
         self._tpl_cache: list[pathlib.Path] = []  # 表情包模板（目录扫描结果）
         self._tpl_at = 0.0
+        self._sticker_tags_cache: list[str] = []  # 表情库可用标签缓存
+        self._sticker_tags_at = 0.0
+        self._last_sticker_path: dict[str, str] = {}  # umo -> 上次发的表情路径
         self._layout_cache: dict[str, tuple[float, dict]] = {}
         self._tool_logged: set[str] = set()
         self._dbg_buf: deque = deque(maxlen=400)   # 后台追踪：真发给模型的东西
@@ -980,6 +1087,11 @@ class ReplyGate(Star):
         self._global_notes: list[str] = []      # 全局永久记忆（不随聊天滚动清空）
         self._group_names: dict[str, str] = {}  # umo -> 群名/会话显示名
         self._group_name_tried: set[str] = set()
+        self._avatars: dict[str, dict] = {}     # uid -> 头像索引元数据
+        self._bot_uid: str = ""                 # 最近观察到的机器人自身 self_id
+        self._avatar_sync_at: float = 0.0       # 上次微信 head_image.db 同步时间戳
+        self._avatar_syncing: bool = False
+        self._avatar_last_sync: dict = {}
         self._active_preset = ""                # 当前生效的预设名
         self._started_at = time.time()
         self._rng = random.random
@@ -993,6 +1105,12 @@ class ReplyGate(Star):
                 (f"/{PLUGIN_DIR}/memory/global", self.api_global_notes_get, ["GET"], "全局永久记忆"),
                 (f"/{PLUGIN_DIR}/memory/global/save", self.api_global_notes_save, ["POST"], "保存全局永久记忆"),
                 (f"/{PLUGIN_DIR}/session/rename", self.api_session_rename, ["POST"], "设置会话名称"),
+                (f"/{PLUGIN_DIR}/avatars/list", self.api_avatars_list, ["GET"], "用户头像列表"),
+                (f"/{PLUGIN_DIR}/avatars/image", self.api_avatars_image, ["GET"], "获取用户头像图片"),
+                (f"/{PLUGIN_DIR}/avatars/upload", self.api_avatars_upload, ["POST"], "上传用户头像"),
+                (f"/{PLUGIN_DIR}/avatars/update", self.api_avatars_update, ["POST"], "更新头像备注"),
+                (f"/{PLUGIN_DIR}/avatars/delete", self.api_avatars_delete, ["POST"], "删除用户头像"),
+                (f"/{PLUGIN_DIR}/avatars/sync", self.api_avatars_sync, ["POST"], "同步微信头像库"),
                 (f"/{PLUGIN_DIR}/preset/list", self.api_preset_list, ["GET"], "预设列表"),
                 (f"/{PLUGIN_DIR}/preset/save", self.api_preset_save, ["POST"], "保存预设"),
                 (f"/{PLUGIN_DIR}/preset/load", self.api_preset_load, ["POST"], "加载预设"),
@@ -1015,8 +1133,9 @@ class ReplyGate(Star):
 
     # ------------------------------------------------------------------ 生命周期与预设
     def _preset_cfg(self, cfg: dict) -> dict:
-        """合并预设配置：保留面板白名单，并在预设未含密钥时沿用面板密钥。"""
-        out = _flatten(cfg or {})
+        """合并预设配置：缺失的新增配置项沿用面板当前值，保留面板白名单与密钥。"""
+        out = dict(self._base_cfg)
+        out.update(_flatten(cfg or {}))
         base_wl = self._base_cfg.get("umo_whitelist")
         if isinstance(base_wl, list):
             out["umo_whitelist"] = list(base_wl)
@@ -1070,6 +1189,19 @@ class ReplyGate(Star):
                     }
         except Exception:  # noqa: BLE001
             self._group_names = {}
+        try:
+            raw_av = await self.queue.get_meta("avatars")
+            if raw_av:
+                parsed_av = json.loads(raw_av)
+                if isinstance(parsed_av, dict):
+                    self._avatars = {
+                        str(k): dict(v)
+                        for k, v in parsed_av.items()
+                        if str(k).strip() and isinstance(v, dict)
+                    }
+        except Exception:  # noqa: BLE001
+            self._avatars = {}
+        self._scan_avatar_dir()
         await self._sync_astrbot_umo_aliases()
         c = self.cfg
         self._log.info(
@@ -1152,6 +1284,22 @@ class ReplyGate(Star):
             self._log.info("reply_gate AI 板块：关闭 → 走常规板块"
                            "（probability=%.2f，昵称=%s）", c.probability, c.bot_names)
 
+        if c.ai_voice_enabled:
+            if c.ai_voice_passthrough:
+                self._log.info(
+                    "reply_gate 语音理解：原生直传（跳过转写，单轮最多 %d 段音频发给主模型）",
+                    c.ai_voice_max_count,
+                )
+            else:
+                self._log.info("reply_gate 语音转写：开（模式=%s）", c.ai_voice_mode)
+        else:
+            self._log.info("reply_gate 语音理解：关（只保留 [语音] 占位）")
+        if c.avatar_enabled:
+            sync_mode, _sync_src = self._avatar_sync_mode()
+            self._log.info("reply_gate 用户头像识别：开（模式=%s，已索引 %d 个，同步=%s，目录=%s）",
+                           c.avatar_mode, len(self._avatars), sync_mode, self._avatar_dir())
+            if sync_mode != "none" and c.avatar_wechat_sync_minutes > 0:
+                asyncio.create_task(self._sync_wechat_avatars(force=False))
         if c.image_gen_enabled:
             self._log.info(
                 "reply_gate 生图：%s @ %s | %s | 生图由%s",
@@ -1184,6 +1332,15 @@ class ReplyGate(Star):
 
         ch = self._channel(umo)
         self._maybe_resolve_group_name(event, umo)
+        if hasattr(event, "get_self_id"):
+            try:
+                sid = str(event.get_self_id() or "").strip()
+            except Exception:  # noqa: BLE001
+                sid = ""
+            if sid:
+                ch.self_id = sid
+                if sid != self._bot_uid:
+                    self._bot_uid = sid
         text = (event.message_str or "").strip()
         # 平台可能把开头的机器人名字（唤醒词）吃掉，用原始文本补回来
         raw_text = self._raw_text(event)
@@ -1191,8 +1348,11 @@ class ReplyGate(Star):
             head = raw_text[: len(raw_text) - len(text)].strip().lstrip("@＠:： ")
             if head and head in self.cfg.bot_names:
                 text = raw_text
-        if not text:                    # 纯图片/表情/At：用 [图片] 之类的占位进上下文
+        voice_refs = self._voice_refs(event) if self.cfg.ai_voice_enabled else []
+        if not text:                    # 纯图片/表情/At/语音：用 [图片]/[语音] 之类的占位进上下文
             text = self._outline(event)
+        if not text and voice_refs:
+            text = "[语音]"
         if not text:
             event.stop_event()
             return
@@ -1211,6 +1371,27 @@ class ReplyGate(Star):
                     descs = await self._describe_images(refs, umo=ch.umo)
                     if descs:
                         text = self._merge_desc(text, descs)
+
+        # 语音：开启「原生语音直传」时跳过转写，缓存音频 data URL 直传给多模态主模型；
+        # 否则收到 Record 语音组件时先转成文字进上下文（支持 DeepSeek ASR / Whisper / 多模态音频 / AstrBot STT）。
+        if self.cfg.ai_voice_enabled:
+            if voice_refs:
+                if self.cfg.ai_voice_passthrough:
+                    await self._cache_voice_refs(
+                        ch, self._name(event), voice_refs, umo=ch.umo)
+                    if "[语音]" not in text:
+                        text = f"{text} [语音]".strip()
+                else:
+                    vtexts = await self._transcribe_voices(voice_refs, umo=ch.umo)
+                    if vtexts:
+                        text = self._merge_voice(text, vtexts)
+            elif (not self.cfg.ai_voice_passthrough
+                  and text.startswith("[语音]") and len(text) > 4
+                  and not text.startswith("[语音][转写:")):
+                # 兼容 AstrBot 内置 STT 已把 Record 转成明文并拼在 [语音] 后面的场景
+                body = text[4:].strip()
+                if body:
+                    text = f"[语音][转写: {body}]"
 
         # 1) 指令识别：用「原始」文本。
         #    AstrBot 的唤醒前缀（常见就是 "/"）会把它从 event.message_str 里剥掉，
@@ -1245,8 +1426,20 @@ class ReplyGate(Star):
             else:
                 continue
             break
-        # 平台有时把 @ 变成 [At:xxx] 占位，一并剥掉
+        # 平台有时把 @ 变成 [At:xxx] 占位，一并剥掉；语音转写同样剥掉壳以便命中昵称/触发词
         core = re.sub(r"^(?:\[At:[^\]]*\]|\[图片\])+", "", core).strip()
+        if core.startswith("[语音][转写:") and core.endswith("]"):
+            core = core[len("[语音][转写:"): -1].strip()
+            for name in self.cfg.bot_names:
+                if not name:
+                    continue
+                for prefix in (f"@{name}", f"＠{name}", name):
+                    if core.startswith(prefix):
+                        core = core[len(prefix):]
+                        break
+                else:
+                    continue
+                break
         core = core.lstrip("@＠ ：:，,。")
 
         # ---- 改图三步：先说改图 → 发图 → 提要求，三个齐了才动手
@@ -1535,6 +1728,28 @@ class ReplyGate(Star):
             ch.images = []
             img_count = len(images)
 
+            audios: list[str] = []
+            audio_note = ""
+            if self.cfg.ai_voice_enabled and self.cfg.ai_voice_passthrough:
+                fresh_aud = [(ts, sender, ref) for ts, sender, ref in ch.audios
+                             if now - ts <= self.cfg.ai_image_ttl]
+                if len(fresh_aud) < len(ch.audios):
+                    self._log.info(
+                        "reply_gate 丢弃 %d 段过期语音（>%.0fs）",
+                        len(ch.audios) - len(fresh_aud), self.cfg.ai_image_ttl)
+                picked_aud = fresh_aud[-self.cfg.ai_voice_max_count:]
+                audios = [ref for _ts, _sender, ref in picked_aud]
+                if picked_aud:
+                    labels = [f"{i}. {sender}发来的语音"
+                              for i, (_ts, sender, _ref) in enumerate(picked_aud, 1)]
+                    audio_note = (
+                        f"[本轮附带 {len(picked_aud)} 段原始语音（按顺序）："
+                        f"{'；'.join(labels)}。请直接听取语音内容与语气自然回应，"
+                        f"不要说“听不到语音”或要求对方发文字。]"
+                    )
+            ch.audios = []
+            audio_count = len(audios)
+
             # 图片两步走：转写已经进上下文了；这里只决定要不要把原图给回复模型。
             # 图门开着就以图门为准；图门关着才看「原图直传」开关。
             if self.cfg.ai_image_gate:
@@ -1560,6 +1775,16 @@ class ReplyGate(Star):
             try:
                 mem_updated = await self._maybe_update_memory(ch)
                 memory_note = self._memory_note(ch)
+                self._maybe_schedule_avatar_sync()
+                avatar_items, avatar_note = await self._select_avatars(
+                    ch, batch, base_img_count=len(images))
+                if avatar_items:
+                    images = list(images) + [p for _u, _n, p in avatar_items]
+                    self._log.info(
+                        "reply_gate 本轮附带头像（%d 张）：%s",
+                        len(avatar_items),
+                        "、".join(n for _u, n, _p in avatar_items),
+                    )
                 use_builtin = (self.cfg.ai_use_astrbot_tools
                                and self._builtin_tool_available(event))
                 search_note, search_query = "", ""
@@ -1600,6 +1825,9 @@ class ReplyGate(Star):
                     ("判断", verdict_flag),
                     ("图门", gate_flag + (f"（{img_count} 张原图）"
                                           if img_count else "")),
+                    ("语音", f"直传 {audio_count} 段" if audio_count else "无"),
+                    ("头像", "、".join(n for _u, n, _p in avatar_items)
+                             if avatar_items else "无"),
                     ("检索", search_query or ("走 AstrBot 工具" if use_builtin
                                               else "无")),
                     ("记忆", mem_text),
@@ -1613,6 +1841,7 @@ class ReplyGate(Star):
                     ("活跃", "是" if active_now else "否", active_now),
                     ("识图", str(img_count), img_count > 0),
                     ("图门", gate_flag, gate_flag in ("要", "不要")),
+                    ("语音直传", str(audio_count), audio_count > 0),
                     ("检索", (search_query or "-")[:12], bool(search_query)),
                     ("记忆", mem_text, bool(memory_note)),
                 ]))
@@ -1620,9 +1849,15 @@ class ReplyGate(Star):
                     ch.summon_note and ch.summon_note_id
                     and ch.summon_note_id in batch_ids
                     and self._clock() - ch.summon_note_at < 90)
+                if avatar_items and self.cfg.avatar_describe_enabled:
+                    asyncio.create_task(
+                        self._maybe_cache_avatar_descs(avatar_items, umo=umo))
                 reply = await self._generate(ch, umo, batch, images,
                                              False, search_note, memory_note,
-                                             event=event)
+                                             event=event,
+                                             avatar_note=avatar_note,
+                                             audios=audios,
+                                             audio_note=audio_note)
             finally:
                 self._inflight -= 1
                 ch.busy = False               # 超时/异常/取消都一定释放
@@ -1695,19 +1930,21 @@ class ReplyGate(Star):
                 if not at_uid:
                     at_uid = await self._at_target(ch, reply)
                 sticker_tag = None
-                m = re.search(r"\[表情(?::([^\]]{1,20}))?\]", reply or "")
+                m = re.search(r"[\[［【]\s*表情(?:[:：]([^\]］】]{1,20}))?\s*[\]］】]", reply or "")
                 if m:
                     sticker_tag = (m.group(1) or "").strip()
                     reply = (reply[:m.start()] + reply[m.end():]).strip()
                 sticker_path = ""
                 if sticker_tag is not None:
-                    sticker_path = await self._sticker_pick(sticker_tag)
+                    sticker_path = await self._sticker_pick(sticker_tag, umo=umo)
                     if sticker_path:
+                        self._last_sticker_path[umo] = sticker_path
                         self._log.info("reply_gate 附一张表情：%s（标签 %s）",
                                        pathlib.Path(sticker_path).name,
                                        sticker_tag or "任意")
                     else:
-                        self._log.info("reply_gate 想发表情但库里没合适的")
+                        self._log.info("reply_gate 想发表情（标签 %s）但库里没合适的",
+                                       sticker_tag or "任意")
 
                 too_dense = self._too_dense(ch)
                 if self.cfg.split_enabled and not too_dense:
@@ -1733,6 +1970,7 @@ class ReplyGate(Star):
                         0.0, self._active_window()
                         - (self._clock() - ch.last_reply_at))) if ch.last_reply_at else 0,
                     "images": img_count,
+                    "audios": audio_count,
                     "gate": gate_flag,
                     "search": search_query or "",
                     "memory": bool(memory_note),
@@ -2031,6 +2269,12 @@ class ReplyGate(Star):
         global_note = self._global_memory_note()
         if global_note:
             input_text = input_text + "\n\n" + global_note[:400]
+        if (self.cfg.ai_voice_enabled and self.cfg.ai_voice_passthrough
+                and ch.audios and any("[语音]" in ln for ln in lines[-3:])):
+            input_text = (
+                input_text
+                + "\n\n（注：主回复模型支持原生听语音，以上未转写的 [语音] 若在当前语境下可能是对你说话、回应刚聊的话题或值得听一下，请判 Y 让主模型直接听）"
+            )
         raw, rec, elapsed = await self._call_aux_llm(
             "语境判断 Y/N", system, input_text,
             umo=ch.umo, temperature=self.cfg.ai_temperature,
@@ -2082,7 +2326,10 @@ class ReplyGate(Star):
                         drop_history: bool = False,
                         search_note: str = "",
                         memory_note: str = "",
-                        event: AstrMessageEvent | None = None) -> str | None:
+                        event: AstrMessageEvent | None = None,
+                        avatar_note: str = "",
+                        audios: list[str] | None = None,
+                        audio_note: str = "") -> str | None:
         """回复走 AstrBot 内置模型（和轻量版一致），只有判断才走 DeepSeek。"""
         provider = await self._provider(umo)
         if provider is None:
@@ -2104,11 +2351,18 @@ class ReplyGate(Star):
         template_note = self._template_note()
         if template_note:
             prompt = prompt + "\n\n" + template_note
+        sticker_note = self._sticker_note()
+        if sticker_note:
+            prompt = prompt + "\n\n" + sticker_note
         if memory_note:
             prompt = prompt + "\n\n" + memory_note
         global_note = self._global_memory_note()
         if global_note:
             prompt = prompt + "\n\n" + global_note
+        if avatar_note:
+            prompt = prompt + "\n\n" + avatar_note
+        if audio_note:
+            prompt = prompt + "\n\n" + audio_note
         # 召唤提示只跟着触发它的那条消息走，别串到别的轮
         if (ch.summon_note and ch.summon_note_id
                 and ch.summon_note_id in (getattr(ch, "_batch_ids", None) or [])
@@ -2126,7 +2380,7 @@ class ReplyGate(Star):
             resp = await asyncio.wait_for(
                 self._invoke(provider, prompt, contexts, system,
                              images or [], event=event, use_tools=True,
-                             purpose="回复", umo=umo),
+                             purpose="回复", umo=umo, audios=audios or []),
                 timeout=self.cfg.timeout,
             )
         except asyncio.TimeoutError:
@@ -2156,7 +2410,8 @@ class ReplyGate(Star):
             self._log.info("reply_gate 模型声明回复目标：#%s", target)
         if self.cfg.ai_model_search:
             looked = await self._model_search(raw_text, ch, prompt, contexts,
-                                              system, images or [])
+                                              system, images or [],
+                                              audios=audios or [])
             if looked:
                 raw_text = looked
             # 兜底：模型要是还留着搜索标记，别发到群里
@@ -2180,7 +2435,8 @@ class ReplyGate(Star):
 
     async def _model_search(self, text: str, ch: Channel, prompt: str,
                             contexts: list[dict], system: str,
-                            images: list[str]) -> str:
+                            images: list[str],
+                            audios: list[str] | None = None) -> str:
         """模型如果只回了 [SEARCH: 词]，替它搜一次再让它回答。返回新文本。"""
         match = re.match(
             r"^\s*[\[【]?\s*(?:SEARCH|搜索)\s*[:：]\s*(.+?)\s*[\]】]?\s*[。.！!]*\s*$",
@@ -2215,7 +2471,8 @@ class ReplyGate(Star):
             resp = await asyncio.wait_for(
                 self._invoke(provider, note + "\n\n" + prompt,
                              contexts, system, images,
-                             purpose="检索后重答", umo=ch.umo),
+                             purpose="检索后重答", umo=ch.umo,
+                             audios=audios or []),
                 timeout=self.cfg.timeout,
             )
         except Exception:  # noqa: BLE001
@@ -2299,24 +2556,31 @@ class ReplyGate(Star):
                       images: list[str] | None = None,
                       event: AstrMessageEvent | None = None,
                       use_tools: bool = False,
-                      purpose: str = "回复", umo: str = ""):
+                      purpose: str = "回复", umo: str = "",
+                      audios: list[str] | None = None):
         """按 provider 的实际签名决定传哪些参数（各版本/各适配器差异很大）。"""
         ctx_text = "\n".join(
             f"[{c.get('role', '?')}] {c.get('content', '')}"
             for c in (contexts or []) if isinstance(c, dict))
+        audio_list = [a for a in (audios or []) if a]
+        audio_desc = (
+            "\n".join(self._describe_ref(a) for a in audio_list)
+            if audio_list else "（无）"
+        )
         rec = self._dbg(
             "llm", purpose, umo=umo, status="run",
             fields=[("模型", self._provider_label(provider)),
                     ("输入", prompt),
                     ("历史上下文", ctx_text or "（无）"),
                     ("系统提示", system),
-                    ("图片", "\n".join(images or []) or "（无）")],
+                    ("图片", "\n".join(images or []) or "（无）"),
+                    ("语音", audio_desc)],
         )
         started = time.monotonic()
         try:
             resp = await self._invoke_once(
                 provider, prompt, contexts, system, images, event,
-                use_tools, rec, started)
+                use_tools, rec, started, audios=audio_list)
         except asyncio.CancelledError:
             self._dbg_end(rec, status="err", elapsed=self._ms(started),
                           extra=[("错误", "调用被取消（超时或页面关掉了）")])
@@ -2327,8 +2591,20 @@ class ReplyGate(Star):
             raise
         return resp
 
+    @staticmethod
+    def _accepts_kwarg(fn, arg_name: str) -> bool:
+        try:
+            for name, param in inspect.signature(fn).parameters.items():
+                if param.kind is inspect.Parameter.VAR_KEYWORD or name == arg_name:
+                    return True
+            return False
+        except (TypeError, ValueError):
+            return False
+
     async def _invoke_once(self, provider, prompt, contexts, system, images,
-                           event, use_tools, rec, started):
+                           event, use_tools, rec, started,
+                           audios: list[str] | None = None):
+        audio_list = [a for a in (audios or []) if a]
         if use_tools and event is not None:
             tools = self._search_tool_set()
             builtin, cite = self._astrbot_search_tools(event)
@@ -2342,7 +2618,10 @@ class ReplyGate(Star):
                     provider_id = provider.meta().id
                 except Exception:  # noqa: BLE001
                     provider_id = ""
-                if provider_id:
+                tool_fn = getattr(self.context, "tool_loop_agent", None)
+                tool_has_audio = bool(
+                    tool_fn and self._accepts_kwarg(tool_fn, "audio_urls"))
+                if provider_id and (not audio_list or tool_has_audio):
                     try:
                         self._log.info("reply_gate 这一轮走工具调用（%d 个工具）",
                                        len(tools))
@@ -2352,16 +2631,19 @@ class ReplyGate(Star):
                                 {"k": "引用提示（接在系统提示后）",
                                  "v": str(cite)[:8000]})
                         tool_names = [getattr(t, "name", "?") for t in tools]
-                        resp = await self.context.tool_loop_agent(
-                            event=event,
-                            chat_provider_id=provider_id,
-                            prompt=prompt,
-                            image_urls=images or [],
-                            contexts=contexts,
-                            system_prompt=system,
-                            tools=tools,
-                            max_steps=4,
-                        )
+                        t_kwargs: dict[str, Any] = {
+                            "event": event,
+                            "chat_provider_id": provider_id,
+                            "prompt": prompt,
+                            "image_urls": images or [],
+                            "contexts": contexts,
+                            "system_prompt": system,
+                            "tools": tools,
+                            "max_steps": 4,
+                        }
+                        if audio_list:
+                            t_kwargs["audio_urls"] = audio_list
+                        resp = await self.context.tool_loop_agent(**t_kwargs)
                         self._dbg_end(
                             rec, status=("err" if getattr(resp, "role", "") == "err"
                                          else "ok"),
@@ -2376,6 +2658,9 @@ class ReplyGate(Star):
                             "reply_gate 工具调用失败，回退普通调用：%s", exc)
                         rec["fields"].append(
                             {"k": "工具回退", "v": str(exc)[:300]})
+                elif provider_id and audio_list and not tool_has_audio:
+                    self._log.info(
+                        "reply_gate tool_loop_agent 不支持 audio_urls，本轮改走 text_chat 直传语音")
         fn = provider.text_chat
         names, has_var_kw = self._signature(provider)
 
@@ -2386,6 +2671,15 @@ class ReplyGate(Star):
             kwargs["contexts"] = contexts
         if images and (not names or has_var_kw or "image_urls" in names):
             kwargs["image_urls"] = images
+        if audio_list:
+            if not names or has_var_kw or "audio_urls" in names:
+                kwargs["audio_urls"] = audio_list
+            else:
+                self._log.warning(
+                    "reply_gate 当前回复模型 provider 不支持 audio_urls，已跳过语音直传（不支持原生音频时请关闭「主模型原生语音直传」）"
+                )
+                rec["fields"].append(
+                    {"k": "语音提示", "v": "provider.text_chat 不支持 audio_urls，已跳过"})
 
         try:
             resp = await fn(**kwargs)
@@ -2613,6 +2907,25 @@ class ReplyGate(Star):
                 status, body = resp.status, await resp.text()
         if status in (401, 402):
             await self._alert_admins(f"DeepSeek HTTP {status}：{(body or '')[:120]}")
+        return status, body
+
+    async def _post_file(self, url: str, fields: dict[str, str],
+                         file_field: str, filename: str, data: bytes,
+                         content_type: str, headers: dict) -> tuple[int, str]:
+        """multipart/form-data 上传（语音转写用）。测试可直接覆盖此方法。"""
+        import aiohttp
+
+        timeout = aiohttp.ClientTimeout(total=min(max(self.cfg.timeout, 15.0), 45.0))
+        form = aiohttp.FormData()
+        for k, v in (fields or {}).items():
+            form.add_field(str(k), str(v))
+        form.add_field(file_field, data, filename=filename,
+                       content_type=content_type)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
+            async with sess.post(url, data=form, headers=headers) as resp:
+                status, body = resp.status, await resp.text()
+        if status in (401, 402):
+            await self._alert_admins(f"语音转写 HTTP {status}：{(body or '')[:120]}")
         return status, body
 
     def _extract(self, data) -> str | None:
@@ -3045,6 +3358,29 @@ class ReplyGate(Star):
                 return "记忆功能是关的（⑦ 长期记忆）。"
             return (f"还没生成过记忆：已攒 {ch.mem_since}/{self.cfg.memory_every} 条，"
                     f"攒够并回一次话就会更新。")
+
+        if arg in ("avatar", "avatars", "头像"):
+            if not is_admin:
+                return "这个只有管理员能看。"
+            if len(parts) > 2 and parts[2].lower() in ("sync", "同步", "refresh", "刷新"):
+                force = len(parts) > 3 and parts[3].lower() in ("force", "强制")
+                res = await self._sync_wechat_avatars(force=force)
+                if not res.get("ok"):
+                    return f"头像同步失败：{res.get('error', '未知错误')}"
+                return (f"微信头像同步完成：共 {res['total']} 个，"
+                        f"更新 {res['updated']} 个，未变更 {res['unchanged']} 个"
+                        + (f"，保留手动覆盖 {res['skipped_manual']} 个"
+                           if res.get("skipped_manual") else "") + "。")
+            self._scan_avatar_dir()
+            sync_mode, sync_src = self._avatar_sync_mode()
+            mode_desc = {
+                "wechat_db": "head_image.db 离线解密（可用 /gate avatar sync 立即同步）",
+                "weflow_cache": f"AstrWeChat 缓存免密钥（{sync_src}，可用 /gate avatar sync 立即同步）",
+                "none": "未就绪（未检测到 weflow/cache/contacts.json，也未配置 ④c 数据库目录与密钥）",
+            }[sync_mode]
+            return (f"用户头像识别：{'开' if self.cfg.avatar_enabled else '关'}"
+                    f"（模式={self.cfg.avatar_mode}，已索引 {len(self._avatars)} 个）\n"
+                    f"微信旁路同步：{mode_desc}")
 
         if arg in ("tpl", "模板", "表情包"):
             if not is_admin:
@@ -3896,6 +4232,18 @@ class ReplyGate(Star):
         return None
 
     # ------------------------------------------------------------------ 表情库
+    _STICKER_SYNONYMS: tuple[tuple[str, ...], ...] = (
+        ("开心", "笑", "大笑", "憋笑", "幸灾乐祸", "得意", "滑稽", "乐"),
+        ("无语", "尴尬", "呆住", "沉默", "翻白眼", "困惑"),
+        ("傲娇", "得意", "不爽", "不屑", "嘲讽", "斜眼", "嫌弃", "皇帝"),
+        ("生气", "骂人", "愤怒", "捅刀", "持刀", "威胁", "暴躁"),
+        ("哭", "委屈", "求饶", "崩溃", "悲伤", "可怜"),
+        ("震惊", "惊讶", "呆住", "困惑", "问号"),
+        ("撒娇", "卖萌", "喜欢", "害羞", "可爱"),
+        ("馋", "流口水", "想吃", "饿"),
+        ("围观", "吃瓜", "暗中观察", "观察", "偷看"),
+    )
+
     def _sticker_root(self) -> pathlib.Path | None:
         if self.cfg.sticker_dir:
             return pathlib.Path(self.cfg.sticker_dir)
@@ -3907,8 +4255,53 @@ class ReplyGate(Star):
         except Exception:  # noqa: BLE001
             return None
 
-    async def _sticker_pick(self, tag: str) -> str:
-        """从表情库随机挑一张，可按标签过滤。挑不到返回空串。"""
+    def _sticker_tags(self, refresh: bool = False) -> list[str]:
+        """从 astrbot_plugin_sticker/index.db 读取高频短标签（缓存 60 秒）。"""
+        if not self.cfg.sticker_enabled:
+            return []
+        now = self._clock()
+        if not refresh and self._sticker_tags_at and now - self._sticker_tags_at < 60.0:
+            return self._sticker_tags_cache
+        root = self._sticker_root()
+        db = (root / "index.db") if root is not None else None
+        if db is None or not db.is_file():
+            self._sticker_tags_cache = []
+            self._sticker_tags_at = now
+            return []
+        counts: dict[str, int] = {}
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+            try:
+                for (raw_tags,) in conn.execute(
+                    "SELECT tags FROM sticker WHERE COALESCE(tags,'') <> ''"
+                ).fetchall():
+                    for tok in re.split(r"[、,，/\s]+", str(raw_tags or "")):
+                        t = tok.strip()
+                        if 1 <= len(t) <= 10:
+                            counts[t] = counts.get(t, 0) + 1
+            finally:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            return self._sticker_tags_cache
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], len(kv[0]), kv[0]))
+        self._sticker_tags_cache = [k for k, _ in ranked[:36]]
+        self._sticker_tags_at = now
+        return self._sticker_tags_cache
+
+    def _sticker_note(self) -> str:
+        """给主模型看表情库已有标签，避免模型瞎猜不存在的标签词。"""
+        if not self.cfg.sticker_enabled:
+            return ""
+        tags = self._sticker_tags()
+        if not tags:
+            return ""
+        return (
+            "【可用表情库标签（仅在情绪非常贴合时在句末附 `[表情:标签]`，克制使用，优先从以下已有标签中选词）】\n"
+            + "、".join(tags)
+        )
+
+    async def _sticker_pick(self, tag: str, *, umo: str = "") -> str:
+        """从表情库挑一张表情：有标签时按标签及同义词精准匹配（匹配不到返回空串，不乱发）。"""
         if not self.cfg.sticker_enabled:
             return ""
         root = self._sticker_root()
@@ -3917,31 +4310,60 @@ class ReplyGate(Star):
         db = root / "index.db"
         if not db.is_file():
             return ""
+        avoid = self._last_sticker_path.get(umo, "") if umo else ""
 
         def _pick() -> str:
             conn = sqlite3.connect(str(db), timeout=3)
             try:
-                if tag:
-                    row = conn.execute(
-                        "SELECT path FROM sticker WHERE tags LIKE ?"
-                        " ORDER BY RANDOM() LIMIT 1", (f"%{tag}%",),
-                    ).fetchone()
+                if not tag:
+                    rows = [r[0] for r in conn.execute(
+                        "SELECT path FROM sticker ORDER BY RANDOM() LIMIT 5"
+                    ).fetchall()]
                 else:
-                    row = conn.execute(
-                        "SELECT path FROM sticker ORDER BY RANDOM() LIMIT 1"
-                    ).fetchone()
+                    # 1) 直接子串命中
+                    rows = [r[0] for r in conn.execute(
+                        "SELECT path FROM sticker WHERE tags LIKE ?"
+                        " ORDER BY RANDOM() LIMIT 10", (f"%{tag}%",),
+                    ).fetchall()]
+                    # 2) 多词拆分或同义词扩展（绝不退化到随机乱抽）
+                    if not rows:
+                        terms: list[str] = [
+                            t.strip() for t in re.split(r"[、,，/\s]+", tag) if len(t.strip()) >= 2
+                        ]
+                        for grp in self._STICKER_SYNONYMS:
+                            if any(g in tag or tag in g for g in grp):
+                                terms.extend(grp)
+                        seen_t: set[str] = set()
+                        for term in terms:
+                            if not term or term in seen_t:
+                                continue
+                            seen_t.add(term)
+                            rows.extend(r[0] for r in conn.execute(
+                                "SELECT path FROM sticker WHERE tags LIKE ?"
+                                " ORDER BY RANDOM() LIMIT 5", (f"%{term}%",),
+                            ).fetchall())
+                valid = [p for p in dict.fromkeys(rows) if p and pathlib.Path(p).is_file()]
+                if not valid:
+                    return ""
+                pool = [p for p in valid if p != avoid] or valid
+                chosen = random.choice(pool)
+                try:
+                    with conn:
+                        conn.execute(
+                            "UPDATE sticker SET used_count = used_count + 1,"
+                            " last_used = ? WHERE path = ?", (time.time(), chosen),
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+                return chosen
             finally:
                 conn.close()
-            return row[0] if row else ""
 
         try:
-            path = await asyncio.to_thread(_pick)
+            return await asyncio.to_thread(_pick)
         except Exception as exc:  # noqa: BLE001
             self._log.warning("reply_gate 读表情库失败：%s", exc)
             return ""
-        if path and pathlib.Path(path).is_file():
-            return path
-        return ""
 
     # ------------------------------------------------------------------ 表情包模板
     _TPL_EXT = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
@@ -4308,25 +4730,29 @@ class ReplyGate(Star):
 
     def _reply_result(self, event: AstrMessageEvent, uid: str, text: str,
                       ch: Channel | None = None, image_path: str = ""):
+        def _build_media(_mc, path_str: str):
+            p = pathlib.Path(path_str).resolve()
+            FileCls = getattr(_mc, "File", None)
+            if p.suffix.lower() == ".gif" and FileCls is not None:
+                return FileCls(name=p.name, file=str(p))
+            return _mc.Image.fromFileSystem(path_str)
+
         if not uid and self.cfg.quote_reply and ch is not None \
                 and ch.last_platform_id:
             try:
-                from astrbot.api.message_components import Plain, Reply
+                import astrbot.api.message_components as _mc
 
-                return event.chain_result(
-                    [Reply(id=ch.last_platform_id), Plain(" " + text)])
+                chain = [_mc.Reply(id=ch.last_platform_id), _mc.Plain(" " + text)]
+                if image_path:
+                    chain.append(_build_media(_mc, image_path))
+                return event.chain_result(chain)
             except Exception:  # noqa: BLE001
                 return event.plain_result(text)
         if not uid and image_path:
             try:
                 import astrbot.api.message_components as _mc
 
-                p = pathlib.Path(image_path).resolve()
-                FileCls = getattr(_mc, "File", None)
-                media = (FileCls(name=p.name, file=str(p))
-                         if p.suffix.lower() == ".gif" and FileCls is not None
-                         else _mc.Image.fromFileSystem(image_path))
-                return event.chain_result([_mc.Plain(" " + text), media])
+                return event.chain_result([_mc.Plain(" " + text), _build_media(_mc, image_path)])
             except Exception:  # noqa: BLE001
                 return event.plain_result(text)
         if not uid:
@@ -4342,12 +4768,7 @@ class ReplyGate(Star):
                 chain.append(_mc.At(qq=uid))
             chain.append(_mc.Plain(" " + text))
             if image_path:
-                p = pathlib.Path(image_path).resolve()
-                FileCls = getattr(_mc, "File", None)
-                media = (FileCls(name=p.name, file=str(p))
-                         if p.suffix.lower() == ".gif" and FileCls is not None
-                         else _mc.Image.fromFileSystem(image_path))
-                chain.append(media)
+                chain.append(_build_media(_mc, image_path))
             return event.chain_result(chain)
         except Exception:  # noqa: BLE001 - 老版本或平台不支持 At 段
             return event.plain_result(f"@{uid} {text}")
@@ -4663,6 +5084,7 @@ class ReplyGate(Star):
             "ai_sample": self.cfg.ai_sample,
             "templates": len(self._templates()),
             "members": len(self._members),
+            "avatars": len(self._avatars),
             "sessions_count": len(self.channels),
             "provider": self._last_provider_label or "-",
             "preset": self._active_preset or "配置面板",
@@ -5196,12 +5618,15 @@ class ReplyGate(Star):
                     self._img_cache.pop(next(iter(self._img_cache)), None)
         return out
 
-    async def _describe_one(self, ref: str, umo: str = "") -> str | None:
+    async def _describe_one(self, ref: str, umo: str = "", *,
+                            prompt_override: str = "",
+                            title: str = "识图转写") -> str | None:
         url = self._endpoint()
         model = self.cfg.ai_vision_model or self.cfg.ai_model
         if not url or not model or not self.cfg.ai_api_key:
             return None
-        prompt = (self.cfg.ai_vision_prompt
+        prompt = (prompt_override
+                  or self.cfg.ai_vision_prompt
                   or self._prompt("prompt_vision", VISION_PROMPT))
         img_url = (self._shrink(ref) if self.cfg.ai_vision_detail == "medium"
                    else ref)
@@ -5221,7 +5646,7 @@ class ReplyGate(Star):
         payload.update(self._thinking())
         started = time.monotonic()
         rec = self._dbg(
-            "pipe", "识图转写", umo=umo, status="run",
+            "pipe", title, umo=umo, status="run",
             fields=[("模型", model), ("图片", self._describe_ref(ref)),
                     ("提示词", prompt)])
         try:
@@ -5271,6 +5696,1060 @@ class ReplyGate(Star):
         if not text or text.startswith("[图片") or text.startswith("[表情"):
             return f"[图片][转写: {body}]"
         return f"{text} [图片][转写: {body}]"
+
+    # ------------------------------------------------------------------ 语音转写
+    @staticmethod
+    def _decode_file_uri(uri: str) -> str:
+        """把 file:/// URI 解码成本地路径（兼容 Windows 盘符与 UNC）。"""
+        parsed = urlsplit(uri)
+        path = unquote(parsed.path or "")
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return f"//{parsed.netloc}{path}"
+        if re.match(r"^/[A-Za-z]:", path):
+            path = path[1:]
+        return path
+
+    @staticmethod
+    def _audio_meta(data: bytes, hint_name: str = "") -> tuple[str, str]:
+        """根据文件头识别音频扩展名和 MIME 类型。"""
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            return "audio.wav", "audio/wav"
+        if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+            return "audio.mp3", "audio/mpeg"
+        if data.startswith(b"OggS"):
+            return "audio.ogg", "audio/ogg"
+        if data.startswith(b"fLaC"):
+            return "audio.flac", "audio/flac"
+        if data.startswith(b"#!AMR"):
+            return "audio.amr", "audio/amr"
+        if b"#!SILK" in data[:16]:
+            return "audio.silk", "application/octet-stream"
+        ext = Path(hint_name).suffix.lower() if hint_name else ""
+        if ext in (".wav", ".mp3", ".ogg", ".flac", ".m4a", ".webm", ".amr"):
+            mime = {
+                ".wav": "audio/wav", ".mp3": "audio/mpeg", ".ogg": "audio/ogg",
+                ".flac": "audio/flac", ".m4a": "audio/mp4", ".webm": "audio/webm",
+                ".amr": "audio/amr",
+            }[ext]
+            return f"audio{ext}", mime
+        return "audio.wav", "audio/wav"
+
+    def _voice_refs(self, event: AstrMessageEvent) -> list[str]:
+        """提取消息中的 Record 语音引用（优先本地文件路径，其次 file:/// / base64:// / URL）。"""
+        out: list[str] = []
+        try:
+            comps = event.get_messages() or []
+        except Exception:  # noqa: BLE001
+            return out
+        for comp in comps:
+            if type(comp).__name__ != "Record":
+                continue
+            candidates = [getattr(comp, attr, None) for attr in ("path", "file", "url")]
+            chosen = ""
+            for value in candidates:
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                v = value.strip()
+                if v.lower().startswith("file://"):
+                    local = self._decode_file_uri(v)
+                    if Path(local).is_file():
+                        chosen = local
+                        break
+                elif Path(v).is_file():
+                    chosen = v
+                    break
+            if not chosen:
+                for value in candidates:
+                    if isinstance(value, str) and value.strip():
+                        v = value.strip()
+                        chosen = (self._decode_file_uri(v)
+                                  if v.lower().startswith("file://") else v)
+                        break
+            if chosen:
+                out.append(chosen)
+                self._log.info("reply_gate 语音引用：%s", self._describe_ref(chosen))
+            if len(out) >= self.cfg.ai_voice_max_count:
+                break
+        return out
+
+    async def _read_audio_bytes(self, ref: str) -> tuple[bytes, str, str, str] | None:
+        """把语音引用读成 (bytes, filename, mime, local_path_or_empty)，上限 8MB。"""
+        max_bytes = 8 * 1024 * 1024
+        low = ref.lower()
+        local_path = ""
+        raw: bytes | None = None
+        hint_name = ""
+        try:
+            if low.startswith("base64://"):
+                raw = base64.b64decode(ref[len("base64://"):])
+            elif low.startswith("data:") and "," in ref:
+                raw = base64.b64decode(ref.split(",", 1)[1])
+            elif low.startswith(("http://", "https://")):
+                raw = await self._fetch_bytes(ref)
+                hint_name = urlsplit(ref).path
+            else:
+                path_str = self._decode_file_uri(ref) if low.startswith("file://") else ref
+                p = Path(path_str)
+                if p.is_file():
+                    local_path = str(p)
+                    hint_name = p.name
+                    if p.stat().st_size <= max_bytes:
+                        raw = p.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate 读取语音失败：%s", exc)
+            return None
+        if not raw or len(raw) > max_bytes:
+            return None
+        fname, mime = self._audio_meta(raw, hint_name)
+        return raw, fname, mime, local_path
+
+    async def _transcribe_via_astrbot_stt(self, ref: str, local_path: str,
+                                          raw: bytes, fname: str,
+                                          umo: str = "") -> str | None:
+        """尝试调用 AstrBot 内置的 STT 提供商（若已配置）。"""
+        ctx = getattr(self, "context", None)
+        if ctx is None:
+            return None
+        stt = None
+        try:
+            getter_async = getattr(ctx, "get_using_stt_provider_async", None)
+            if callable(getter_async):
+                stt = await getter_async(umo) if umo else await getter_async()
+            else:
+                getter = getattr(ctx, "get_using_stt_provider", None)
+                if callable(getter):
+                    stt = getter(umo) if umo else getter()
+        except Exception:  # noqa: BLE001
+            stt = None
+        if stt is None or not hasattr(stt, "get_text"):
+            return None
+        tmp_path: Path | None = None
+        target = local_path
+        try:
+            if not target:
+                tmp_path = Path(tempfile.gettempdir()) / f"rg_voice_{hashlib.sha1(raw).hexdigest()[:12]}_{fname}"
+                tmp_path.write_bytes(raw)
+                target = str(tmp_path)
+            res = await asyncio.wait_for(
+                stt.get_text(audio_url=target),
+                timeout=min(max(self.cfg.timeout, 15.0), 35.0),
+            )
+            return (res or "").strip() or None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate AstrBot STT 调用失败：%s", exc)
+            return None
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _build_voice_url(base: str, suffix: str) -> str:
+        b = (base or "").rstrip("/")
+        if not b:
+            return ""
+        if b.endswith(suffix):
+            return b
+        if b.endswith("/v1"):
+            return b + suffix
+        return b + "/v1" + suffix
+
+    def _infer_voice_mode(self) -> tuple[str, str, str, str]:
+        """解析实际使用的语音转写后端：(mode, base, key, model)。"""
+        c = self.cfg
+        mode = c.ai_voice_mode
+        base = c.ai_voice_api_base or c.ai_api_base
+        key = c.ai_voice_api_key or c.ai_api_key
+        model = c.ai_voice_model
+        if mode != "auto":
+            return mode, base, key, model
+        if c.ai_voice_api_base:
+            low = c.ai_voice_api_base.lower()
+            if "deepseek" in low or low.endswith("/tools/asr"):
+                return "deepseek_asr", base, key, model
+            if low.endswith("/chat/completions") or model.lower().startswith(("gemini", "gpt-4o", "qwen")):
+                return "chat_audio", base, key, model
+            return "whisper", base, key, model
+        if base and key:
+            if "deepseek" in base.lower() or base.lower().endswith("/tools/asr"):
+                return "deepseek_asr", base, key, model
+            return "whisper", base, key, model
+        return "astrbot_stt", base, key, model
+
+    async def _cache_voice_refs(self, ch: Channel, sender: str,
+                                refs: list[str], umo: str = "") -> int:
+        """原生语音直传：立即将语音读为 data URL 缓存到频道队列，避免事件结束后临时音频被框架清理。"""
+        now = self._clock()
+        added = 0
+        for ref in refs[: self.cfg.ai_voice_max_count]:
+            loaded = await self._read_audio_bytes(ref)
+            if loaded:
+                raw, fname, mime, _local_path = loaded
+                b64 = base64.b64encode(raw).decode("ascii")
+                cached_ref = f"data:{mime};base64,{b64}"
+                size_kb = max(1, len(raw) // 1024)
+                self._log.info("reply_gate 语音直传缓存：%s (%d KB, %s)",
+                               fname, size_kb, mime)
+                self._dbg("pipe", "语音直传缓存", umo=umo, status="ok",
+                          fields=[("发送者", sender),
+                                  ("音频", f"{fname} ({size_kb} KB, {mime})")],
+                          text="跳过转写，等待随本轮请求直传给主回复模型")
+            else:
+                cached_ref = ref
+                self._log.info("reply_gate 语音直传缓存（原引用）：%s",
+                               self._describe_ref(ref))
+            ch.audios.append((now, sender, cached_ref))
+            added += 1
+        del ch.audios[:-6]
+        return added
+
+    async def _transcribe_voices(self, refs: list[str],
+                                 umo: str = "") -> list[str]:
+        """逐段转写语音，带内容哈希缓存避免重复计费。"""
+        out: list[str] = []
+        for ref in refs[: self.cfg.ai_voice_max_count]:
+            loaded = await self._read_audio_bytes(ref)
+            if not loaded:
+                continue
+            raw, fname, mime, local_path = loaded
+            key = hashlib.sha1(raw).hexdigest()[:16]
+            cached = self._voice_cache.get(key)
+            if cached:
+                out.append(cached)
+                continue
+            text = await self._transcribe_one(
+                ref, raw, fname, mime, local_path, umo=umo)
+            if text:
+                out.append(text)
+                self._voice_cache[key] = text
+                if len(self._voice_cache) > 100:
+                    self._voice_cache.pop(next(iter(self._voice_cache)), None)
+        return out
+
+    async def _transcribe_one(self, ref: str, raw: bytes, fname: str,
+                              mime: str, local_path: str,
+                              umo: str = "") -> str | None:
+        started = time.monotonic()
+        mode, base, key, model = self._infer_voice_mode()
+
+        # auto 模式且未显式填专用地址时，优先尝一次 AstrBot 已启用的 STT（失败自动回退）
+        if self.cfg.ai_voice_mode == "auto" and not self.cfg.ai_voice_api_base:
+            stt_text = await self._transcribe_via_astrbot_stt(
+                ref, local_path, raw, fname, umo=umo)
+            if stt_text:
+                clean = " ".join(stt_text.split())[:500]
+                self._log.info("reply_gate 语音转写(AstrBot STT) %dms：%s",
+                               int((time.monotonic() - started) * 1000), clean)
+                self._dbg("pipe", "语音转写", umo=umo, status="ok",
+                          elapsed=self._ms(started),
+                          fields=[("方式", "astrbot_stt"),
+                                  ("音频", f"{fname} ({len(raw) // 1024} KB)")],
+                          text=clean)
+                return clean
+
+        if mode == "astrbot_stt":
+            stt_text = await self._transcribe_via_astrbot_stt(
+                ref, local_path, raw, fname, umo=umo)
+            if not stt_text:
+                return None
+            clean = " ".join(stt_text.split())[:500]
+            self._log.info("reply_gate 语音转写(AstrBot STT) %dms：%s",
+                           int((time.monotonic() - started) * 1000), clean)
+            self._dbg("pipe", "语音转写", umo=umo, status="ok",
+                      elapsed=self._ms(started),
+                      fields=[("方式", "astrbot_stt"),
+                              ("音频", f"{fname} ({len(raw) // 1024} KB)")],
+                      text=clean)
+            return clean
+
+        if not base or not key:
+            return None
+
+        headers = {"Authorization": f"Bearer {key}"}
+        rec = self._dbg(
+            "pipe", "语音转写", umo=umo, status="run",
+            fields=[("方式", mode), ("模型", model or "-"),
+                    ("音频", f"{fname} ({len(raw) // 1024} KB)")])
+        try:
+            if mode == "deepseek_asr":
+                url = self._build_voice_url(base, "/tools/asr")
+                status, body = await asyncio.wait_for(
+                    self._post_file(url, {}, "file", fname, raw, mime, headers),
+                    timeout=min(max(self.cfg.timeout, 15.0), 35.0),
+                )
+            elif mode == "whisper":
+                url = self._build_voice_url(base, "/audio/transcriptions")
+                fields = {"model": model or "whisper-1"}
+                status, body = await asyncio.wait_for(
+                    self._post_file(url, fields, "file", fname, raw, mime, headers),
+                    timeout=min(max(self.cfg.timeout, 15.0), 35.0),
+                )
+            else:  # chat_audio：通过多模态对话接口传 data:audio/...;base64,...
+                url = self._build_voice_url(base, "/chat/completions")
+                b64 = base64.b64encode(raw).decode("ascii")
+                payload = {
+                    "model": model or self.cfg.ai_model,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "text", "text": VOICE_PROMPT},
+                        {"type": "image_url",
+                         "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ]}],
+                    "temperature": 0,
+                }
+                req_headers = {"Content-Type": "application/json",
+                               "Authorization": f"Bearer {key}"}
+                status, body = await asyncio.wait_for(
+                    self._post(url, payload, req_headers),
+                    timeout=min(max(self.cfg.timeout, 15.0), 35.0),
+                )
+        except asyncio.TimeoutError:
+            self._log.warning("reply_gate 语音转写超时（%s）。", mode)
+            self._dbg_end(rec, status="err", elapsed=self._ms(started),
+                          extra=[("错误", "语音转写超时")])
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate 语音转写异常：%s", exc)
+            self._dbg_end(rec, status="err", elapsed=self._ms(started),
+                          extra=[("错误", str(exc))])
+            return None
+
+        if status != 200:
+            self._log.warning("reply_gate 语音转写 HTTP %s：%s",
+                              status, (body or "")[:200])
+            self._dbg_end(rec, status="err", elapsed=self._ms(started),
+                          extra=[("HTTP", f"{status} {(body or '')[:300]}")])
+            return None
+        try:
+            data = json.loads(body)
+        except (TypeError, ValueError):
+            self._dbg_end(rec, status="err", elapsed=self._ms(started),
+                          extra=[("错误", "返回不是 JSON")])
+            return None
+
+        if mode == "chat_audio":
+            text = (self._extract(data) or "").strip()
+        else:
+            raw_text = data.get("text") if isinstance(data, dict) else ""
+            text = str(raw_text or "").strip()
+        if not text:
+            self._dbg_end(rec, status="warn", elapsed=self._ms(started),
+                          extra=[("结果", "空")])
+            return None
+        text = " ".join(text.split())[:500]
+        self._log.info("reply_gate 语音转写 %dms：%s",
+                       int((time.monotonic() - started) * 1000), text)
+        self._dbg_end(rec, status="ok", elapsed=self._ms(started), text=text)
+        return text
+
+    @staticmethod
+    def _merge_voice(text: str, transcripts: list[str]) -> str:
+        """统一成 `[语音][转写: 内容]`，便于判断模型和回复模型识别语音原话。"""
+        body = "；".join(transcripts)
+        clean = (text or "").strip()
+        if not clean or clean == "[语音]" or clean.startswith("[语音]"):
+            rest = clean[4:].strip() if clean.startswith("[语音]") else ""
+            if rest and rest not in body:
+                return f"[语音][转写: {body}] {rest}"
+            return f"[语音][转写: {body}]"
+        return f"{clean} [语音][转写: {body}]"
+
+    # ------------------------------------------------------------------ 用户头像识别（选择性看图 + 离线旁路同步）
+    def _avatar_dir(self) -> Path:
+        if self.cfg.avatar_dir:
+            return Path(self.cfg.avatar_dir)
+        return Path(self.queue.path).parent / "avatars"
+
+    async def _save_avatars(self) -> None:
+        if not self.queue.ok:
+            return
+        try:
+            await self.queue.set_meta(
+                "avatars", json.dumps(self._avatars, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("reply_gate 保存头像索引失败：%s", exc)
+
+    def _scan_avatar_dir(self) -> None:
+        """扫描本地头像目录，将手动放进去的 <uid>.jpg/png/webp/gif 自动纳入索引。"""
+        root = self._avatar_dir()
+        if not root.is_dir():
+            return
+        exts = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+        try:
+            files = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for p in files:
+            if not p.is_file() or p.suffix.lower() not in exts:
+                continue
+            uid = p.stem.strip()
+            if not uid:
+                continue
+            prev = self._avatars.get(uid)
+            if prev and prev.get("file") == p.name:
+                continue
+            try:
+                raw = p.read_bytes()
+            except OSError:
+                continue
+            if not raw or len(raw) > 4 * 1024 * 1024:
+                continue
+            sha1 = hashlib.sha1(raw).hexdigest()
+            self._avatars[uid] = {
+                "file": p.name,
+                "sha1": sha1,
+                "name": (prev or {}).get("name") or self._members.get(uid) or uid,
+                "wxid": (prev or {}).get("wxid", ""),
+                "source": (prev or {}).get("source") or "manual",
+                "desc": (prev or {}).get("desc", "") if (prev or {}).get("desc_sha1") == sha1 else "",
+                "desc_sha1": sha1 if ((prev or {}).get("desc") and (prev or {}).get("desc_sha1") == sha1) else "",
+                "updated_at": int(p.stat().st_mtime),
+            }
+
+    def _resolve_avatar(self, uid: str, name: str = "") -> tuple[str, dict | None]:
+        """按 uid → 目录直查 → 昵称 → 可选 QQ 回退查找头像路径。"""
+        uid = str(uid or "").strip()
+        name = str(name or "").strip()
+        root = self._avatar_dir()
+
+        if uid:
+            entry = self._avatars.get(uid)
+            if entry:
+                fn = Path(str(entry.get("file") or "")).name
+                if fn:
+                    p = root / fn
+                    if p.is_file():
+                        return str(p), entry
+            for ext in (".jpg", ".png", ".webp", ".jpeg", ".gif"):
+                p = root / f"{uid}{ext}"
+                if p.is_file():
+                    return str(p), self._avatars.get(uid)
+
+        if name:
+            for k, entry in self._avatars.items():
+                if entry.get("name") == name:
+                    fn = Path(str(entry.get("file") or "")).name
+                    if fn and (root / fn).is_file():
+                        return str(root / fn), entry
+            for ext in (".jpg", ".png", ".webp", ".jpeg", ".gif"):
+                p = root / f"{name}{ext}"
+                if p.is_file():
+                    return str(p), None
+
+        if self.cfg.avatar_qq_fallback and uid.isdigit():
+            return (f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=640",
+                    {"name": name or uid, "source": "qq", "desc": ""})
+        return "", None
+
+    def _avatar_sync_mode(self) -> tuple[str, str]:
+        """判断可用的旁路头像同步方式：wechat_db（离线解密）或 weflow_cache（AstrWeChat 免密钥缓存）。"""
+        c = self.cfg
+        if c.avatar_wechat_db_dir and c.avatar_wechat_db_key:
+            return "wechat_db", c.avatar_wechat_db_dir
+        mod = _load_avatar_sync()
+        if mod is not None and hasattr(mod, "resolve_weflow_contacts_json"):
+            cpath = mod.resolve_weflow_contacts_json(c.avatar_wechat_db_dir)
+            if cpath is not None:
+                return "weflow_cache", str(cpath)
+        return "none", ""
+
+    def _maybe_schedule_avatar_sync(self) -> None:
+        c = self.cfg
+        if not c.avatar_enabled or c.avatar_wechat_sync_minutes <= 0:
+            return
+        if self._avatar_syncing:
+            return
+        if time.time() - self._avatar_sync_at < c.avatar_wechat_sync_minutes * 60:
+            return
+        sync_mode, _src = self._avatar_sync_mode()
+        if sync_mode == "none":
+            return
+        self._avatar_sync_at = time.time()
+        try:
+            asyncio.create_task(self._sync_wechat_avatars(force=False))
+        except RuntimeError:
+            pass
+
+    async def _sync_wechat_avatars(self, *, force: bool = False) -> dict:
+        """异步在线程池中执行旁路头像同步（自动支持 AstrWeChat 免密钥缓存与 head_image.db 离线解密）。"""
+        if self._avatar_syncing:
+            return {"ok": False, "error": "已有同步任务正在运行"}
+        mod = _load_avatar_sync()
+        if mod is None:
+            return {"ok": False, "error": "未找到 avatar_sync.py 模块"}
+        sync_mode, sync_src = self._avatar_sync_mode()
+        if sync_mode == "none":
+            return {"ok": False, "error": "未检测到 AstrWeChat 缓存（weflow/cache/contacts.json），且未在「④c」配置微信数据目录与密钥"}
+
+        self._avatar_syncing = True
+        started = time.monotonic()
+        try:
+            if sync_mode == "wechat_db":
+                res = await asyncio.to_thread(
+                    mod.sync_wechat_avatars,
+                    self.cfg.avatar_wechat_db_dir,
+                    self.cfg.avatar_wechat_db_key,
+                    self._avatar_dir(),
+                    dict(self._avatars),
+                    force=force,
+                )
+            else:
+                res = await asyncio.to_thread(
+                    mod.sync_weflow_contacts_avatars,
+                    sync_src,
+                    self._avatar_dir(),
+                    dict(self._avatars),
+                    force=force,
+                )
+            self._avatar_sync_at = time.time()
+            if res.get("ok"):
+                self._avatars = res.pop("index", self._avatars)
+                await self._save_avatars()
+                self._avatar_last_sync = {**res, "at": int(time.time())}
+                mode_lbl = ("AstrWeChat 缓存免密钥"
+                            if sync_mode == "weflow_cache" else "head_image.db 离线")
+                self._log.info(
+                    "reply_gate 头像同步完成（%s）%dms：共 %d，更新 %d，未变 %d，保留手动 %d%s",
+                    mode_lbl,
+                    int((time.monotonic() - started) * 1000),
+                    res["total"], res["updated"], res["unchanged"],
+                    res.get("skipped_manual", 0),
+                    f"，失败 {res['failed']}" if res.get("failed") else "",
+                )
+                self._dbg("pipe", "头像同步", status="ok",
+                          elapsed=self._ms(started),
+                          fields=[("方式", mode_lbl),
+                                  ("总数", str(res["total"])),
+                                  ("更新", str(res["updated"])),
+                                  ("未变更", str(res["unchanged"]))],
+                          text=f"{mode_lbl}同步完成")
+            else:
+                self._avatar_last_sync = {**res, "at": int(time.time())}
+                self._log.warning("reply_gate 微信头像同步失败：%s", res.get("error"))
+                self._dbg("pipe", "头像同步", status="err",
+                          elapsed=self._ms(started),
+                          text=str(res.get("error") or "同步失败"))
+            return res
+        except Exception as exc:  # noqa: BLE001
+            err = {"ok": False, "error": str(exc)}
+            self._avatar_last_sync = {**err, "at": int(time.time())}
+            self._log.warning("reply_gate 微信头像同步异常：%s", exc)
+            return err
+        finally:
+            self._avatar_syncing = False
+
+    def _bot_display_name(self, entry: dict | None = None, uid: str = "") -> str:
+        ename = str((entry or {}).get("name") or "").strip()
+        if (ename and ename != uid
+                and ename.lower() not in ("bot", "self")
+                and not ename.startswith("wxid_")):
+            return ename
+        for bn in self.cfg.bot_names:
+            if bn:
+                return bn
+        return ename or "我自己"
+
+    def _resolve_bot_avatar(self, ch: Channel | None = None) -> tuple[str, str, dict | None]:
+        """定位机器人自身头像：优先手动标记的自身头像，其次 self_id / is_self / bot / 机器人昵称。"""
+        sid = ((ch.self_id if ch else "") or self._bot_uid or "").strip()
+        # 1) 手动上传且明确指向机器人自身的优先（含 self_id、is_self、bot/self）
+        for u, ent in self._avatars.items():
+            if ent.get("source") == "manual" and (
+                ent.get("is_self") or u.lower() in ("bot", "self") or (sid and u == sid)
+            ):
+                p, e = self._resolve_avatar(u)
+                if p:
+                    return u, p, e
+        # 2) 按平台 self_id 查找（微信 head_image.db 同步的账号头像会命中这里）
+        if sid:
+            p, e = self._resolve_avatar(sid)
+            if p:
+                return sid, p, e
+        # 3) 按同步或手动标记的 is_self 查找
+        for u, ent in self._avatars.items():
+            if ent.get("is_self"):
+                p, e = self._resolve_avatar(u)
+                if p:
+                    return u, p, e
+        # 4) 兼容按特殊 ID（bot / self）或机器人昵称放进 avatars/ 目录的文件
+        for alias in ("bot", "self"):
+            p, e = self._resolve_avatar(alias)
+            if p:
+                return alias, p, e
+        for bn in self.cfg.bot_names:
+            if bn:
+                p, e = self._resolve_avatar("", bn)
+                if p:
+                    return f"bot:{bn}", p, e
+        return "", "", None
+
+    def _avatar_candidates(self, ch: Channel,
+                           batch: list[tuple[str, str]]) -> list[dict]:
+        """收集本轮可选头像的候选成员（优先本批发言者与机器人自己，其次近期活跃成员，上限 12）。"""
+        self._scan_avatar_dir()
+        seen: set[str] = set()
+        out: list[dict] = []
+
+        def _add(uid: str, name: str, in_batch: bool = False,
+                 is_self: bool = False,
+                 resolved: tuple[str, dict | None] | None = None) -> None:
+            uid = str(uid or "").strip()
+            name = str(name or "").strip()
+            key = uid or f"name:{name}"
+            if not key or key in seen or len(out) >= 12:
+                return
+            if resolved is not None:
+                path, entry = resolved
+            else:
+                path, entry = self._resolve_avatar(uid, name)
+            if not path:
+                return
+            seen.add(key)
+            if is_self:
+                disp = self._bot_display_name(entry, uid)
+            else:
+                disp = name or (entry or {}).get("name") or self._members.get(uid) or uid
+            out.append({
+                "uid": uid or disp,
+                "name": disp,
+                "path": path,
+                "desc": str((entry or {}).get("desc") or "").strip(),
+                "in_batch": in_batch,
+                "is_self": is_self,
+            })
+
+        batch_uids = list(getattr(ch, "_batch_uids", []) or [])
+        for i, (nm, _tx) in enumerate(batch):
+            uid = batch_uids[i] if i < len(batch_uids) else ""
+            _add(uid, nm, in_batch=True)
+
+        # 机器人自身头像置顶保留，避免联系人较多时被 12 人上限截掉
+        bot_uid, bot_path, bot_entry = self._resolve_bot_avatar(ch)
+        if bot_path:
+            _add(bot_uid, "", in_batch=False, is_self=True,
+                 resolved=(bot_path, bot_entry))
+            if ch.self_id:
+                seen.add(ch.self_id)
+            if self._bot_uid:
+                seen.add(self._bot_uid)
+
+        # 近期上下文里的活跃发言者
+        rec_uids = list(ch.recent_uids or [])
+        rec_msgs = list(ch.recent or [])
+        for idx in range(len(rec_msgs) - 1, -1, -1):
+            nm = rec_msgs[idx][0]
+            if nm == "assistant":
+                continue
+            uid = rec_uids[idx] if idx < len(rec_uids) else ""
+            _add(uid, nm, in_batch=False)
+
+        # 其余已记住的成员（支持群里点名没发言的人）
+        for uid, nm in self._members.items():
+            _add(uid, nm, in_batch=False)
+        for uid, entry in self._avatars.items():
+            _add(uid, str(entry.get("name") or ""), in_batch=False)
+        return out
+
+    @staticmethod
+    def _parse_avatar_selection(raw: str | None, candidates: list[dict],
+                                max_n: int) -> list[dict]:
+        """解析头像门控输出：NONE 或 1,2 / 成员名列表。"""
+        txt = (raw or "").strip()
+        if not txt:
+            return []
+        upper = txt.upper().strip("。.!！:： ")
+        if upper in ("NONE", "NO", "N", "无", "不需要", "不用", "0"):
+            return []
+        picked: list[dict] = []
+        used: set[str] = set()
+        # 1) 优先按编号匹配
+        for num in re.findall(r"\b(\d{1,2})\b", txt):
+            idx = int(num) - 1
+            if 0 <= idx < len(candidates):
+                c = candidates[idx]
+                if c["uid"] not in used:
+                    used.add(c["uid"])
+                    picked.append(c)
+                    if len(picked) >= max_n:
+                        return picked
+        # 2) 兜底按昵称匹配
+        for c in candidates:
+            if c["name"] and c["name"] in txt and c["uid"] not in used:
+                used.add(c["uid"])
+                picked.append(c)
+                if len(picked) >= max_n:
+                    return picked
+        return picked
+
+    async def _select_avatars(
+        self, ch: Channel, batch: list[tuple[str, str]],
+        *, base_img_count: int = 0,
+    ) -> tuple[list[tuple[str, str, str]], str]:
+        """选择性决定本轮给主模型看哪些成员的头像原图，并生成说明文本。"""
+        if not self.cfg.avatar_enabled:
+            return [], ""
+        candidates = self._avatar_candidates(ch, batch)
+        if not candidates:
+            return [], ""
+
+        # 快速预筛：合并本批与最近 2 条消息，未触发头像/外观相关语境时零开销跳过选图
+        probe_lines = [t for _n, t in batch]
+        for nm, tx in ch.recent[-2:]:
+            if nm != "assistant":
+                probe_lines.append(tx)
+        probe_text = "\n".join(probe_lines)
+
+        selected: list[dict] = []
+        if _AVATAR_HINT_RE.search(probe_text):
+            max_n = self.cfg.avatar_max_images
+            if self._ai_on and self._endpoint() and self.cfg.ai_api_key:
+                aliases = "/".join(bn for bn in self.cfg.bot_names if bn)[:40]
+
+                def _roster_line(i: int, c: dict) -> str:
+                    tags = []
+                    if c.get("is_self"):
+                        tag = "你自己/机器人本人"
+                        if aliases and c["name"] not in self.cfg.bot_names:
+                            tag += f"，群里常叫：{aliases}"
+                        tags.append(tag)
+                    elif c["in_batch"]:
+                        tags.append("本轮发言")
+                    if c["desc"]:
+                        tags.append(f"已知印象：{c['desc']}")
+                    suffix = "".join(f"（{t}）" for t in tags)
+                    return f"{i}. {c['name']}{suffix}"
+
+                roster = "\n".join(
+                    _roster_line(i, c) for i, c in enumerate(candidates, 1)
+                )
+                ctx_lines = [f"{n}: {t}" for n, t in ch.recent[-6:]]
+                for n, t in batch:
+                    line = f"{n}: {t}"
+                    if not ctx_lines or ctx_lines[-1] != line:
+                        ctx_lines.append(line)
+                user_msg = (
+                    "【最近群聊】\n" + "\n".join(ctx_lines)
+                    + "\n\n【可查看头像的成员】\n" + roster
+                )
+                raw, rec, elapsed = await self._call_aux_llm(
+                    "头像选择",
+                    AVATAR_GATE_PROMPT.format(max_n=max_n),
+                    user_msg,
+                    umo=ch.umo,
+                    temperature=0.0,
+                    timeout=min(self.cfg.timeout, 12.0),
+                    fields=[("候选", "、".join(
+                        (f"{c['name']}[自己]" if c.get("is_self") else c["name"])
+                        for c in candidates))],
+                )
+                if raw is not None:
+                    selected = self._parse_avatar_selection(raw, candidates, max_n)
+                    if rec is not None:
+                        picked_lbl = ("、".join(c["name"] for c in selected)
+                                      if selected else "不看头像")
+                        self._dbg_end(rec, status="ok", elapsed=elapsed,
+                                      text=raw, extra=[("选中", picked_lbl)])
+                else:
+                    selected = self._fallback_pick_avatars(batch, candidates, max_n)
+            else:
+                selected = self._fallback_pick_avatars(batch, candidates, max_n)
+
+        # 构造附带说明与可选文字印象
+        note_parts: list[str] = []
+        selected_uids = {c["uid"] for c in selected}
+        if selected:
+            lines = ["【附带的用户头像（你当前可直接看到以下头像原图，序号对应附带图片位置）】"]
+            for idx, c in enumerate(selected, start=base_img_count + 1):
+                if c.get("is_self"):
+                    lines.append(f"- 你自己的头像（{c['name']}）：附带图片第 {idx} 张")
+                else:
+                    lines.append(f"- 成员「{c['name']}」的头像：附带图片第 {idx} 张")
+            note_parts.append("\n".join(lines))
+
+        if self.cfg.avatar_mode == "always_desc":
+            desc_lines = []
+            for c in candidates:
+                if c["uid"] in selected_uids or not c["desc"]:
+                    continue
+                if c.get("is_self") or c["in_batch"] or len(desc_lines) < 4:
+                    who = f"你自己（{c['name']}）" if c.get("is_self") else c["name"]
+                    desc_lines.append(f"- {who}：{c['desc']}")
+                if len(desc_lines) >= 5:
+                    break
+            if desc_lines:
+                note_parts.append("【已知成员头像印象】\n" + "\n".join(desc_lines))
+
+        return (
+            [(c["uid"], c["name"], c["path"]) for c in selected],
+            "\n\n".join(note_parts),
+        )
+
+    @staticmethod
+    def _fallback_pick_avatars(batch: list[tuple[str, str]],
+                               candidates: list[dict],
+                               max_n: int) -> list[dict]:
+        """无辅助模型时的启发式兜底：优先挑问机器人自己或点到名的人，否则选最新发言者。"""
+        text = " ".join(t for _n, t in batch)
+        picked: list[dict] = []
+        used: set[str] = set()
+        self_cands = [c for c in candidates if c.get("is_self")]
+        if self_cands and re.search(
+            r"你的?(?:头像|头图|情头|pfp)|你(?:长啥样|长什么样|换了?头像|用的?啥头像|用的?什么头像|头像.{0,4}(?:啥|什么|谁|好看|像))",
+            text,
+            re.IGNORECASE,
+        ):
+            for c in self_cands:
+                if c["uid"] not in used and len(picked) < max_n:
+                    used.add(c["uid"])
+                    picked.append(c)
+        for c in candidates:
+            if c["name"] and c["name"] in text and c["uid"] not in used and len(picked) < max_n:
+                used.add(c["uid"])
+                picked.append(c)
+        if picked:
+            return picked[:max_n]
+        in_batch = [c for c in candidates if c["in_batch"]]
+        if in_batch:
+            return in_batch[-max_n:]
+        return candidates[:1]
+
+    async def _maybe_cache_avatar_descs(self, items: list[tuple[str, str, str]],
+                                        umo: str = "") -> None:
+        """后台为刚看过的头像缓存一句话文字印象（不影响主回复延迟）。"""
+        if not self.cfg.avatar_describe_enabled or not self._ai_on:
+            return
+        changed = False
+        for uid, _name, path in items:
+            entry = self._avatars.get(uid)
+            if not entry:
+                continue
+            sha1 = str(entry.get("sha1") or "")
+            if entry.get("desc") and sha1 and entry.get("desc_sha1") == sha1:
+                continue
+            ref = self._to_data_ref(path)
+            if not ref:
+                continue
+            desc = await self._describe_one(
+                ref, umo=umo, prompt_override=AVATAR_DESC_PROMPT, title="头像描述")
+            if desc:
+                entry["desc"] = desc[:60]
+                entry["desc_sha1"] = sha1
+                changed = True
+        if changed:
+            await self._save_avatars()
+
+    def _avatar_data_url(self, uid: str, *, max_bytes: int = 4 * 1024 * 1024) -> str:
+        path, _entry = self._resolve_avatar(uid)
+        if not path or path.startswith(("http://", "https://")):
+            return path
+        p = Path(path)
+        if not p.is_file():
+            return ""
+        try:
+            if p.stat().st_size > max_bytes:
+                return ""
+            raw = p.read_bytes()
+        except OSError:
+            return ""
+        mime = self._mime_of(raw)
+        return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
+
+    async def api_avatars_list(self):
+        self._scan_avatar_dir()
+        uids: list[str] = []
+        seen: set[str] = set()
+        bot_uid = self._bot_uid
+        has_self_entry = any(
+            ent.get("is_self") or u.lower() in ("bot", "self") or (bot_uid and u == bot_uid)
+            for u, ent in self._avatars.items()
+        )
+        seed_uids = []
+        if bot_uid:
+            seed_uids.append(bot_uid)
+        elif not has_self_entry:
+            seed_uids.append("bot")
+        for u in seed_uids + list(self._avatars.keys()) + list(self._members.keys()):
+            su = str(u or "").strip()
+            if su and su not in seen:
+                seen.add(su)
+                uids.append(su)
+        root = self._avatar_dir()
+        items = []
+        for uid in uids:
+            entry = self._avatars.get(uid) or {}
+            fn = Path(str(entry.get("file") or "")).name
+            p = (root / fn) if fn else None
+            has_file = bool(p and p.is_file())
+            size = p.stat().st_size if has_file else 0
+            thumb = self._avatar_data_url(uid, max_bytes=160 * 1024) if has_file else ""
+            is_self = bool(
+                entry.get("is_self")
+                or uid.lower() in ("bot", "self")
+                or (bot_uid and uid == bot_uid)
+            )
+            disp_name = (
+                self._bot_display_name(entry, uid)
+                if is_self
+                else str(entry.get("name") or self._members.get(uid) or uid)
+            )
+            items.append({
+                "uid": uid,
+                "name": disp_name,
+                "wxid": str(entry.get("wxid") or ""),
+                "source": str(entry.get("source") or ("manual" if has_file else "none")),
+                "is_self": is_self,
+                "has_avatar": has_file,
+                "size": size,
+                "desc": str(entry.get("desc") or ""),
+                "updated_at": int(entry.get("updated_at") or 0),
+                "data_url": thumb,
+            })
+        items.sort(key=lambda x: (
+            0 if x["is_self"] else 1,
+            0 if x["has_avatar"] else 1,
+            -x["updated_at"],
+            x["name"],
+        ))
+        sync_mode, sync_src = self._avatar_sync_mode()
+        return json_response({
+            "items": items,
+            "bot_uid": bot_uid,
+            "avatar_enabled": self.cfg.avatar_enabled,
+            "avatar_mode": self.cfg.avatar_mode,
+            "avatar_dir": str(root),
+            "sync_ready": sync_mode != "none",
+            "sync_mode": sync_mode,
+            "sync_source": sync_src,
+            "wechat_db_dir": self.cfg.avatar_wechat_db_dir,
+            "sync_minutes": self.cfg.avatar_wechat_sync_minutes,
+            "last_sync": self._avatar_last_sync,
+        })
+
+    async def api_avatars_image(self):
+        uid = str(request.query.get("uid", "") or "").strip()
+        if not uid:
+            return error_response("缺少 uid", status=400)
+        data_url = self._avatar_data_url(uid)
+        if not data_url:
+            return error_response("该成员暂无头像", status=404)
+        return json_response({"uid": uid, "data_url": data_url})
+
+    async def api_avatars_upload(self):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return error_response("参数格式错误", status=400)
+        uid = str(body.get("uid") or "").strip()
+        name = str(body.get("name") or "").strip()[:40]
+        data_url = str(body.get("data_url") or "").strip()
+        desc = str(body.get("desc") or "").strip()[:100]
+        if not uid or any(ch in uid for ch in ("/", "\\", "..")):
+            return error_response("无效的用户 ID", status=400)
+        if not data_url:
+            return error_response("缺少图片数据", status=400)
+        b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:  # noqa: BLE001
+            return error_response("图片 base64 解码失败", status=400)
+        if not raw or len(raw) > 4 * 1024 * 1024:
+            return error_response("图片为空或超过 4MB 上限", status=400)
+        ext = (".png" if raw.startswith(b"\x89PNG\r\n\x1a\n")
+               else ".gif" if raw.startswith(b"GIF8")
+               else ".webp" if (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+               else ".jpg" if raw[:3] == b"\xff\xd8\xff" else "")
+        if not ext:
+            return error_response("仅支持 JPG / PNG / WEBP / GIF 图片", status=400)
+
+        root = self._avatar_dir()
+        root.mkdir(parents=True, exist_ok=True)
+        prev = self._avatars.get(uid) or {}
+        old_file = Path(str(prev.get("file") or "")).name
+        fname = f"{uid}{ext}"
+        if old_file and old_file != fname:
+            try:
+                (root / old_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+        (root / fname).write_bytes(raw)
+        sha1 = hashlib.sha1(raw).hexdigest()
+        is_self = bool(
+            body.get("is_self")
+            or prev.get("is_self")
+            or uid.lower() in ("bot", "self")
+            or (self._bot_uid and uid == self._bot_uid)
+        )
+        rec = {
+            "file": fname,
+            "sha1": sha1,
+            "name": name or prev.get("name") or (self._bot_display_name(None, uid) if is_self else (self._members.get(uid) or uid)),
+            "wxid": prev.get("wxid", ""),
+            "source": "manual",
+            "desc": desc if desc else (prev.get("desc", "") if prev.get("desc_sha1") == sha1 else ""),
+            "desc_sha1": sha1 if (desc or (prev.get("desc") and prev.get("desc_sha1") == sha1)) else "",
+            "updated_at": int(time.time()),
+        }
+        if is_self:
+            rec["is_self"] = True
+        self._avatars[uid] = rec
+        await self._save_avatars()
+        return json_response({"uid": uid, "item": self._avatars[uid]})
+
+    async def api_avatars_update(self):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return error_response("参数格式错误", status=400)
+        uid = str(body.get("uid") or "").strip()
+        if not uid:
+            return error_response("缺少 uid", status=400)
+        entry = self._avatars.get(uid)
+        if not entry:
+            return error_response("未找到该成员头像记录", status=404)
+        if "name" in body:
+            entry["name"] = str(body.get("name") or "").strip()[:40] or uid
+        if "desc" in body:
+            d = str(body.get("desc") or "").strip()[:100]
+            entry["desc"] = d
+            entry["desc_sha1"] = entry.get("sha1", "") if d else ""
+        entry["updated_at"] = int(time.time())
+        await self._save_avatars()
+        return json_response({"uid": uid, "item": entry})
+
+    async def api_avatars_delete(self):
+        body = await request.json()
+        if not isinstance(body, dict):
+            return error_response("参数格式错误", status=400)
+        uid = str(body.get("uid") or "").strip()
+        if not uid:
+            return error_response("缺少 uid", status=400)
+        entry = self._avatars.pop(uid, None)
+        if entry:
+            fn = Path(str(entry.get("file") or "")).name
+            if fn:
+                try:
+                    (self._avatar_dir() / fn).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            await self._save_avatars()
+        return json_response({"uid": uid, "deleted": bool(entry)})
+
+    async def api_avatars_sync(self):
+        body = {}
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        except Exception:  # noqa: BLE001
+            pass
+        force = bool(body.get("force", False))
+        res = await self._sync_wechat_avatars(force=force)
+        if not res.get("ok"):
+            return error_response(str(res.get("error") or "同步失败"), status=400)
+        return json_response(res)
 
     def _channel(self, umo: str) -> Channel:
         ch = self.channels.get(umo)
@@ -5506,8 +6985,11 @@ class ReplyGate(Star):
         if not self.cfg.always_reply_on_at:
             return False
 
-        # 0) 句首直接叫机器人昵称也算点名
-        head = (text or "").strip().lstrip("@＠ ")
+        # 0) 句首直接叫机器人昵称也算点名（兼容语音转写前缀）
+        head = (text or "").strip()
+        if head.startswith("[语音][转写:") and head.endswith("]"):
+            head = head[len("[语音][转写:"): -1].strip()
+        head = head.lstrip("@＠ ")
         for name in self.cfg.bot_names:
             if name and head.startswith(name):
                 return True

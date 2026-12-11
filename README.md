@@ -1,4 +1,4 @@
-# 群聊回复闸门 · `astrbot_plugin_reply_gate_ai` v2.1.0
+# 群聊回复闸门 · `astrbot_plugin_reply_gate_ai` v2.3.0
 
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>=4.0,<5`）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
 
@@ -11,7 +11,7 @@
 
 - **双模式触发（AI 优先、互斥）**：默认由轻量 OpenAI 兼容模型读取上下文输出 `Y / N` 决定是否插话；关闭 `ai_enabled` 可切回 `@ / 引用 / 昵称 + 随机概率` 常规模式。
 - **防刷屏与节奏控制**：合并缓冲窗口（`quiet_seconds` / `max_wait_seconds`）、保底触发与活跃窗口、串行锁与 sqlite 队列熔断；支持正则 / 分隔词 / AI 分段发送。
-- **图片门控与多媒体**：群图先转写进上下文，再由判断模型决定是否传原图给主模型；支持 OpenAI 兼容生图 / 三步改图，以及 Pillow 本地表情包模板配字。
+- **图片门控与多媒体**：群图先转写进上下文，再由判断模型决定是否传原图给主模型；支持 OneBot `Record` 语音理解——多模态主模型（如 Gemini）可一键开启**原生语音直传**跳过转写直接听原声，不支持音频的模型则自动转文字（DeepSeek ASR / Whisper 兼容 / 多模态音频 / AstrBot STT）；支持**用户头像选择性识别**（平时零开销，聊到头像/情头时按需将目标成员或机器人自身头像原图传给主模型，支持 AstrWeChat 缓存免密钥自动同步、微信 4.x `head_image.db` 离线解密同步与 WebUI 手动上传）、OpenAI 兼容生图 / 三步改图，以及 Pillow 本地表情包模板配字。
 - **联网检索与双层记忆**：优先复用 AstrBot 搜索工具，按需检索注入上下文；支持**全局永久记忆**（不随聊天滚动清空，追加在 prompt 末尾）与按群隔离的**会话滚动记忆**，均存入 `queue.db`。
 - **Web 管理页（「闸门管理」）**：自动显示群名称（支持手动改名）、27 项自定义状态卡片、对话时间线、三栏模型追踪、队列、全局与会话记忆编辑与预设导入导出（导出自动剥离 API Key）。
 
@@ -46,6 +46,7 @@
 | `/gate memory` / `/gate memory clear` | 管理员 | 查看记忆 / 清空当前会话滚动记忆（不影响全局永久记忆） |
 | `/gate preset list\|save\|load\|del\|reset` | 管理员 | 管理配置预设（`reset` 恢复面板配置） |
 | `/gate search 关键词` / `/search 关键词` | 管理员 | 测试联网检索 / 联网搜索并由主模型直接回答 |
+| `/gate avatar` / `/gate avatar sync` | 管理员 | 查看头像识别状态 / 触发微信头像同步（优先 AstrWeChat 免密钥缓存） |
 | `/gate tpl` / `/gate members` | 管理员 | 查看本地表情包模板 / 最近记录的群成员 |
 | `/line` / `/line clear` | 管理员 | 查看或清空未回复请求队列 |
 
@@ -54,7 +55,7 @@
 ## Web 管理页与预设说明
 
 - **入口**：AstrBot WebUI → 插件 → **闸门管理**（`views/memory/`）。
-- **预设规则**：加载预设后覆盖行为参数，但 **`umo_whitelist` 始终以配置面板为准**；导出自动移除 `ai_api_key` / `image_gen_api_key`；点 **恢复面板配置** 或发 `/gate preset reset` 可一键切回面板参数。
+- **预设规则**：加载预设后覆盖行为参数，但 **`umo_whitelist` 始终以配置面板为准**；导出自动移除 `ai_api_key` / `image_gen_api_key` / `ai_voice_api_key` / `avatar_wechat_db_key`；点 **恢复面板配置** 或发 `/gate preset reset` 可一键切回面板参数。
 - **表情包模板（可选）**：将图片放入 `data/plugin_data/astrbot_plugin_reply_gate_ai/templates`，文件名即模板名，可附同名 `.json` 配置 `box` / `color` / `size` / `stroke` / `weight` / `note`。
 
 ---

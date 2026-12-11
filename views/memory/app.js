@@ -77,6 +77,7 @@ const STATUS_CARDS = [
   ["image_jobs", "生图任务", (s) => String(s.image_jobs || 0)],
   ["templates", "表情模板", (s) => `${s.templates || 0} 个`],
   ["members", "已知成员", (s) => `${s.members || 0} 人`],
+  ["avatars", "用户头像", (s) => `${s.avatars || 0} 个`],
   ["sessions_count", "活跃会话", (s) => `${s.sessions_count || 0} 个`],
   ["provider", "回复模型", (s) => s.provider || "-"],
   ["preset", "生效预设", (s) => s.preset || "配置面板"],
@@ -175,6 +176,7 @@ document.querySelectorAll(".tab").forEach((tab) => {
     if (name === "debug") { loadSessions(); dbgPopulateSessions(); loadDebug(true); startDbgTimer(); }
     if (name === "queue") loadQueue();
     if (name === "memory") { loadGlobalNotes(); loadMemory(); }
+    if (name === "avatars") loadAvatars();
     if (name === "presets") loadPresets();
   });
 });
@@ -868,6 +870,172 @@ async function clearDebug() {
   }
 }
 
+// ---------------- 用户头像
+let avatarItems = [];
+let avatarUploadTarget = null;
+
+function readImageAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function sourceBadge(src) {
+  if (src === "manual") return ["手动覆盖", "primary"];
+  if (src === "weflow_cache") return ["AstrWeChat 缓存", "ok"];
+  if (src === "wechat_db") return ["微信库同步", "ok"];
+  if (src === "qq") return ["QQ头像", ""];
+  return ["未绑定", ""];
+}
+
+function renderAvatars() {
+  const grid = $("avGrid");
+  const empty = $("avEmpty");
+  if (!grid) return;
+  const kw = ($("avSearch") ? $("avSearch").value : "").trim().toLowerCase();
+  const onlyBound = Boolean($("avOnlyBound") && $("avOnlyBound").checked);
+  const list = avatarItems.filter((it) => {
+    if (onlyBound && !it.has_avatar) return false;
+    if (!kw) return true;
+    return (
+      (it.name || "").toLowerCase().includes(kw) ||
+      (it.uid || "").toLowerCase().includes(kw) ||
+      (it.wxid || "").toLowerCase().includes(kw) ||
+      (it.desc || "").toLowerCase().includes(kw)
+    );
+  });
+  if ($("avCount")) {
+    const bound = avatarItems.filter((x) => x.has_avatar).length;
+    $("avCount").textContent = `显示 ${list.length} / 共 ${avatarItems.length} 人（已有头像 ${bound}）`;
+  }
+  grid.innerHTML = "";
+  if (empty) empty.hidden = list.length > 0;
+
+  for (const it of list) {
+    const card = document.createElement("div");
+    card.className = "av-card";
+
+    const top = document.createElement("div");
+    top.className = "av-top";
+    if (it.has_avatar) {
+      const img = document.createElement("img");
+      img.className = "av-img";
+      img.alt = it.name || it.uid;
+      if (it.data_url) {
+        img.src = it.data_url;
+      } else {
+        apiGet("avatars/image", { uid: it.uid }).then((r) => {
+          if (r && r.data_url) img.src = r.data_url;
+        }).catch(() => {});
+      }
+      top.append(img);
+    } else {
+      const ph = document.createElement("div");
+      ph.className = "av-img";
+      ph.textContent = (it.name || it.uid || "?").slice(0, 1).toUpperCase();
+      top.append(ph);
+    }
+
+    const info = document.createElement("div");
+    info.className = "av-info";
+    const nm = document.createElement("div");
+    nm.className = "av-name";
+    nm.textContent = it.name || it.uid;
+    nm.title = it.name || it.uid;
+    const sub = document.createElement("div");
+    sub.className = "av-sub";
+    sub.textContent = `ID: ${it.uid}` + (it.wxid ? ` · ${it.wxid}` : "");
+    sub.title = sub.textContent;
+    info.append(nm, sub);
+
+    const [bText, bCls] = sourceBadge(it.source);
+    const pill = document.createElement("span");
+    pill.className = "pill" + (bCls ? " " + bCls : "");
+    pill.textContent = it.is_self ? `机器人自己 · ${bText}` : bText;
+    top.append(info, pill);
+
+    const descInput = document.createElement("input");
+    descInput.type = "text";
+    descInput.className = "av-desc";
+    descInput.placeholder = "一句话头像印象（可手动编辑，留空看图后自动生成）";
+    descInput.value = it.desc || "";
+
+    const actions = document.createElement("div");
+    actions.className = "av-actions";
+    const upBtn = document.createElement("button");
+    upBtn.className = "ghost sm";
+    upBtn.type = "button";
+    upBtn.textContent = it.has_avatar ? "更换头像" : "上传头像";
+    upBtn.addEventListener("click", () => {
+      avatarUploadTarget = { uid: it.uid, name: it.name || it.uid, desc: descInput.value.trim() };
+      $("avFileInput").click();
+    });
+    const saveBtn = document.createElement("button");
+    saveBtn.className = "ghost sm";
+    saveBtn.type = "button";
+    saveBtn.textContent = "保存备注";
+    saveBtn.disabled = !it.has_avatar;
+    saveBtn.addEventListener("click", async () => {
+      try {
+        await apiPost("avatars/update", { uid: it.uid, name: it.name, desc: descInput.value.trim() });
+        it.desc = descInput.value.trim();
+        toast("已保存头像印象");
+      } catch (e) { toast("保存失败：" + (e.message || e)); }
+    });
+    actions.append(upBtn, saveBtn);
+    if (it.has_avatar) {
+      const delBtn = document.createElement("button");
+      delBtn.className = "ghost danger sm";
+      delBtn.type = "button";
+      delBtn.textContent = "删除";
+      delBtn.addEventListener("click", async () => {
+        try {
+          await apiPost("avatars/delete", { uid: it.uid });
+          toast("已删除头像");
+          await loadAvatars();
+        } catch (e) { toast("删除失败：" + (e.message || e)); }
+      });
+      actions.append(delBtn);
+    }
+
+    card.append(top, descInput, actions);
+    grid.append(card);
+  }
+}
+
+async function loadAvatars() {
+  try {
+    const data = await apiGet("avatars/list");
+    avatarItems = data.items || [];
+    const modeLabel = data.avatar_mode === "always_desc" ? "平时附印象 + 按需传原图" : "智能门控按需传原图";
+    const syncText = data.sync_mode === "weflow_cache"
+      ? `AstrWeChat 缓存免密钥同步：已就绪（每 ${data.sync_minutes || 0} 分钟）`
+      : data.sync_ready
+        ? `微信离线库同步：已就绪（每 ${data.sync_minutes || 0} 分钟）`
+        : "微信旁路同步：未检测到 AstrWeChat 缓存，可在 ④c 配置目录与密钥或直接手动上传";
+    if ($("avBanner")) {
+      $("avBanner").textContent = `头像识别：${data.avatar_enabled ? "开启" : "关闭"}（${modeLabel}） · ${syncText}`;
+    }
+    renderAvatars();
+  } catch (e) {
+    if ($("avBanner")) $("avBanner").textContent = "加载头像列表失败：" + (e.message || e);
+  }
+}
+
+async function syncWechatAvatars() {
+  try {
+    toast("正在离线同步微信头像库…");
+    const r = await withTimeout(bridge.apiPost("avatars/sync", { force: false }), 30000, "avatars/sync");
+    toast(`同步完成：共 ${r.total || 0} 个，更新 ${r.updated || 0} 个`);
+    await loadAvatars();
+  } catch (e) {
+    toast("同步失败：" + (e.message || e));
+  }
+}
+
 // ---------------- 事件绑定
 $("refreshTrace").addEventListener("click", () => { loadState(); loadTrace(); });
 $("sessionSel").addEventListener("change", () => {
@@ -925,6 +1093,40 @@ $("importFile").addEventListener("change", (ev) => {
   ev.target.value = "";
 });
 $("refreshPreset").addEventListener("click", loadPresets);
+$("avRefreshBtn").addEventListener("click", loadAvatars);
+$("avSyncBtn").addEventListener("click", syncWechatAvatars);
+$("avSearch").addEventListener("input", renderAvatars);
+$("avOnlyBound").addEventListener("change", renderAvatars);
+$("avAddPickBtn").addEventListener("click", () => {
+  const uid = ($("avNewUid").value || "").trim();
+  if (!uid) { toast("请先填写用户 ID"); return; }
+  avatarUploadTarget = {
+    uid,
+    name: ($("avNewName").value || "").trim() || uid,
+    desc: ($("avNewDesc").value || "").trim(),
+  };
+  $("avFileInput").click();
+});
+$("avFileInput").addEventListener("change", async (ev) => {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file || !avatarUploadTarget) return;
+  try {
+    const dataUrl = await readImageAsDataUrl(file);
+    await apiPost("avatars/upload", { ...avatarUploadTarget, data_url: dataUrl });
+    toast(`已上传 ${avatarUploadTarget.name} 的头像`);
+    if ($("avNewUid") && $("avNewUid").value.trim() === avatarUploadTarget.uid) {
+      $("avNewUid").value = "";
+      $("avNewName").value = "";
+      $("avNewDesc").value = "";
+    }
+    await loadAvatars();
+  } catch (e) {
+    toast("上传失败：" + (e.message || e));
+  } finally {
+    avatarUploadTarget = null;
+  }
+});
 
 $("dbgSel").addEventListener("change", () => { dbgOpen.clear(); loadDebug(true); });
 $("dbgSearch").addEventListener("input", () => renderDebugItems(dbgCache));

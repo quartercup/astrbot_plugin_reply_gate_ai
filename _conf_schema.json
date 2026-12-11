@@ -75,7 +75,7 @@
         "description": "判断模型名",
         "type": "string",
         "default": "deepseek-chat",
-        "hint": "推荐使用低延迟轻量模型（如 deepseek-chat / deepseek-flash 等）。"
+        "hint": "推荐使用低延迟轻量模型（如 deepseek-chat / gpt-4o-mini 等）。"
       },
       "ai_sample": {
         "description": "送检抽样比例",
@@ -364,6 +364,156 @@
           "step": 10
         },
         "hint": "超过该秒数的历史图片不再带入回复。"
+      }
+    }
+  },
+  "voice": {
+    "type": "object",
+    "description": "④b 语音理解（原生语音直传 / 语音转文字）",
+    "collapsed": true,
+    "items": {
+      "ai_voice_enabled": {
+        "description": "启用语音理解",
+        "type": "bool",
+        "default": true,
+        "obvious_hint": true,
+        "hint": "收到 OneBot Record 语音消息时读取语音内容；由下方「主模型原生语音直传」决定直接发音频还是先转文字。"
+      },
+      "ai_voice_passthrough": {
+        "description": "主模型原生语音直传（不走转写）",
+        "type": "bool",
+        "default": false,
+        "obvious_hint": true,
+        "hint": "主回复模型支持原生音频输入（如 Gemini 等多模态模型）时开启：跳过 STT 转写，直接把原始语音发给主模型听（保留语气情绪、省去转写步骤）；不支持音频输入的模型请保持关闭以走下方转写。开启时建议关闭 AstrBot 面板自带 STT，避免框架提前转写。"
+      },
+      "ai_voice_mode": {
+        "description": "转写方式（关闭直传时生效）",
+        "type": "string",
+        "default": "auto",
+        "options": [
+          "auto",
+          "deepseek_asr",
+          "whisper",
+          "chat_audio",
+          "astrbot_stt"
+        ],
+        "labels": [
+          "自动选择（推荐）",
+          "DeepSeek ASR（/v1/tools/asr）",
+          "OpenAI Whisper 兼容（/audio/transcriptions）",
+          "多模态对话模型（Gemini 等）",
+          "仅用 AstrBot 内置 STT"
+        ],
+        "hint": "自动模式：若未填专用地址，优先尝试 AstrBot 内置 STT，未配则自动复用判断模型的 DeepSeek ASR 或 Whisper。"
+      },
+      "ai_voice_api_base": {
+        "description": "语音转写 API 地址（留空复用判断模型）",
+        "type": "string",
+        "default": "",
+        "hint": "可选：单独指定语音转写接口地址；留空自动复用 ai_api_base。"
+      },
+      "ai_voice_api_key": {
+        "description": "语音转写 API Key（留空复用判断模型）",
+        "type": "string",
+        "default": "",
+        "secret": true,
+        "hint": "可选：单独指定语音转写密钥；留空自动复用 ai_api_key。"
+      },
+      "ai_voice_model": {
+        "description": "语音转写模型（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "Whisper 模式留空默认 whisper-1；多模态对话模式填支持音频的模型名（如 gemini-2.5-flash）。"
+      },
+      "ai_voice_max_count": {
+        "description": "单条/单轮最多处理几段语音",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 4,
+          "step": 1
+        }
+      }
+    }
+  },
+  "avatar": {
+    "type": "object",
+    "description": "④c 用户头像识别（选择性看图 + 离线同步）",
+    "collapsed": true,
+    "items": {
+      "avatar_enabled": {
+        "description": "启用用户头像识别",
+        "type": "bool",
+        "default": true,
+        "obvious_hint": true,
+        "hint": "允许模型在合适语境下选择性看到目标成员的头像原图（平时闲聊不传图、零额外开销）。"
+      },
+      "avatar_mode": {
+        "description": "触发策略",
+        "type": "string",
+        "default": "gate",
+        "options": [
+          "gate",
+          "always_desc"
+        ],
+        "labels": [
+          "智能门控按需传原图（推荐）",
+          "平时附带一句话印象 + 按需传原图"
+        ],
+        "hint": "门控模式：平时不传头像，聊到头像/情头/外观时由判断模型挑 1~N 个目标成员传原图给主模型。"
+      },
+      "avatar_describe_enabled": {
+        "description": "顺手缓存一句话头像印象",
+        "type": "bool",
+        "default": true,
+        "hint": "后台为看过的头像缓存 ≤35 字描述，换头像后按哈希自动刷新（也可在管理页手动编辑）。"
+      },
+      "avatar_max_images": {
+        "description": "单轮最多附带几个头像原图",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 4,
+          "step": 1
+        }
+      },
+      "avatar_dir": {
+        "description": "本地头像目录（留空自动）",
+        "type": "string",
+        "default": "",
+        "hint": "留空默认 data/plugin_data/astrbot_plugin_reply_gate_ai/avatars；支持手动上传或在「闸门管理 → 用户头像」管理。"
+      },
+      "avatar_wechat_db_dir": {
+        "description": "微信 4.x 数据目录或 WeFlow 缓存路径（可选）",
+        "type": "string",
+        "default": "",
+        "hint": "配合 AstrWeChat 时留空即可自动读取 %APPDATA%\\weflow\\cache\\contacts.json（免密钥）；仅在离线解密 head_image.db 时填写 xwechat_files 目录。"
+      },
+      "avatar_wechat_db_key": {
+        "description": "微信 4.x 数据库密钥（64 位 Hex，离线解密可选）",
+        "type": "string",
+        "default": "",
+        "secret": true,
+        "hint": "留空时自动走 AstrWeChat 免密钥缓存同步；仅在使用 head_image.db 纯离线解密时才需填写 64 位十六进制密钥（导出预设自动剥离）。"
+      },
+      "avatar_wechat_sync_minutes": {
+        "description": "微信头像自动同步间隔（分钟）",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 0,
+          "max": 1440,
+          "step": 10
+        },
+        "hint": "0 = 仅手动同步（通过 WebUI 按钮或 /gate avatar sync 触发）。"
+      },
+      "avatar_qq_fallback": {
+        "description": "纯数字 ID 回退 QQ 头像（仅 QQ 平台开）",
+        "type": "bool",
+        "default": false,
+        "hint": "AstrWeChat 微信用户请保持关闭（微信 ID 是哈希数字，不是 QQ 号）。"
       }
     }
   },

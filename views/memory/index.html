@@ -432,6 +432,40 @@
     th { font-weight: 600; color: var(--muted); font-size: 12px; }
     tr.current td { background: color-mix(in srgb, var(--primary) 8%, transparent); }
     .empty { padding: 28px 0; text-align: center; color: var(--muted); font-size: 13px; }
+    .avatar-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .av-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .av-top { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .av-img {
+      width: 48px; height: 48px; border-radius: 50%;
+      object-fit: cover; flex: 0 0 auto;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 700; color: var(--muted); font-size: 16px;
+    }
+    .av-info { flex: 1 1 auto; min-width: 0; }
+    .av-name {
+      font-weight: 600; font-size: 13.5px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .av-sub {
+      font-size: 11.5px; color: var(--muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .av-desc { width: 100%; font-size: 12px !important; padding: 4px 8px !important; background: var(--bg) !important; }
+    .av-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     #toast {
       position: fixed;
       left: 50%;
@@ -465,6 +499,7 @@
     <button class="tab" data-panel="debug">后台追踪</button>
     <button class="tab" data-panel="queue">队列</button>
     <button class="tab" data-panel="memory">长期记忆</button>
+    <button class="tab" data-panel="avatars">用户头像</button>
     <button class="tab" data-panel="presets">预设</button>
   </nav>
 
@@ -580,6 +615,39 @@
         <button class="ghost danger" id="clear">清空该会话记忆</button>
       </div>
     </div>
+  </section>
+
+  <!-- 用户头像 -->
+  <section class="panel" id="panel-avatars">
+    <div class="banner">
+      <span id="avBanner">加载中…</span>
+      <span class="spacer"></span>
+      <button class="ghost sm" id="avSyncBtn" type="button" title="从微信 4.x head_image.db 离线同步（保留手动覆盖）">从微信同步头像</button>
+      <button class="ghost sm" id="avRefreshBtn" type="button">刷新</button>
+    </div>
+
+    <div class="section-box">
+      <div class="section-head">
+        <h2>手动绑定 / 上传头像</h2>
+        <span class="meta">手动上传的头像不会被微信自动同步覆盖</span>
+      </div>
+      <div class="toolbar" style="margin-bottom:0;">
+        <input type="text" id="avNewUid" placeholder="用户 ID（填 bot 可设机器人头像）" style="width:205px;" />
+        <input type="text" id="avNewName" placeholder="显示昵称（可选）" style="width:140px;" />
+        <input type="text" id="avNewDesc" placeholder="一句话头像印象（可选）" style="flex:1 1 180px;" />
+        <button id="avAddPickBtn" type="button">选择图片上传</button>
+        <input type="file" id="avFileInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden />
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <input type="search" id="avSearch" placeholder="搜索昵称 / ID / 头像印象…" style="width:240px;" />
+      <label class="toggle"><input type="checkbox" id="avOnlyBound" /> 仅看已有头像</label>
+      <span class="spacer"></span>
+      <span class="meta" id="avCount">0 人</span>
+    </div>
+    <div class="avatar-grid" id="avGrid"></div>
+    <div class="empty" id="avEmpty" hidden>暂无成员记录</div>
   </section>
 
   <!-- 预设 -->
