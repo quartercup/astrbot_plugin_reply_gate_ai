@@ -1,9 +1,9 @@
 name: astrbot_plugin_reply_gate_ai
-display_name: 灵犀群聊 · AI 拟人插话
-desc: 让轻量 AI 根据群聊上下文决定是否开口，由 AstrBot 对话模型生成回复；支持防刷屏合并、分段发送、图片门控、原生语音直传与 STT、用户头像选择性识别、联网检索、双层长期记忆与 Web 管理页。
-short_desc: 轻量 AI 判语境决定是否插话，多模态听语音看图识头像，打造拟人群聊体验。
+display_name: 知趣 · AI 拟人群聊
+desc: 让轻量 AI 根据群聊语境决定何时开口，由 AstrBot 主模型像真人群友一样自然接话；支持防刷屏合并与分段发送、图片门控、原生语音直传与 STT、用户头像选择性识别、AI 生图与三步改图、AI 表情包模板配字与表情库联动、联网检索、双层长期记忆与 Web 管理页。
+short_desc: 懂分寸的 AI 拟人群聊插件：自动判断插话时机，支持语音、识图、头像、AI 生图与表情包。
 author: quartercup
-version: 2.3.1
+version: 2.3.2
 astrbot_version: ">=4.0,<5"
 repo: https://github.com/quartercup/astrbot_plugin_reply_gate_ai
 social_link: https://github.com/quartercup
@@ -12,8 +12,10 @@ support_platforms:
   - aiocqhttp
 tags:
   - 群聊
-  - 主动回复
+  - 拟人回复
   - 多模态
+  - 生图
+  - 表情包
   - 长期记忆
 views:
   - name: memory
