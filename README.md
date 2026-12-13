@@ -1,4 +1,4 @@
-# 知趣 · AI 拟人群聊（`astrbot_plugin_reply_gate_ai` v2.3.2）
+# 冒泡 · 活人感拟人群聊（`astrbot_plugin_reply_gate_ai` v2.3.3）
 
 面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot)（`>=4.0,<5`）的智能群聊回复控制插件：**轻量 AI 判断要不要开口，AstrBot 主对话模型负责怎么说**。
 

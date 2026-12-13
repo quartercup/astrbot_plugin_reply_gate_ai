@@ -1,9 +1,9 @@
 name: astrbot_plugin_reply_gate_ai
-display_name: 知趣 · AI 拟人群聊
+display_name: 冒泡 · 活人感拟人群聊
 desc: 让轻量 AI 根据群聊语境决定何时开口，由 AstrBot 主模型像真人群友一样自然接话；支持防刷屏合并与分段发送、图片门控、原生语音直传与 STT、用户头像选择性识别、AI 生图与三步改图、AI 表情包模板配字与表情库联动、联网检索、双层长期记忆与 Web 管理页。
-short_desc: 懂分寸的 AI 拟人群聊插件：自动判断插话时机，支持语音、识图、头像、AI 生图与表情包。
+short_desc: 活人感 AI 拟人主动回复群聊插件：看气氛自动插话，支持语音、识图、头像、AI 生图与表情包。
 author: quartercup
-version: 2.3.2
+version: 2.3.3
 astrbot_version: ">=4.0,<5"
 repo: https://github.com/quartercup/astrbot_plugin_reply_gate_ai
 social_link: https://github.com/quartercup
@@ -12,7 +12,8 @@ support_platforms:
   - aiocqhttp
 tags:
   - 群聊
-  - 拟人回复
+  - 主动回复
+  - 活人感
   - 多模态
   - 生图
   - 表情包
